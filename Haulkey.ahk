@@ -8107,12 +8107,17 @@ PruneCalls() {
 
 ; =====================================================================
 ;  FILL OUR SYSTEM  (Ctrl+Alt+V, works in any window)
-;  Open the load's Carrier Information tab in our system, press the key:
-;  1. EDIT, then Driver 1 Name, Driver 1 Phone, Tractor and Trailer from
-;     the last call card (each box found by its label); asks you, then SAVE
-;  2. key 4 (Updates), Update Type = Update Requested
-;  3. Contact Method = Phone, Contact Person = Dispatcher, Additional
-;     Information = the note (empty date/time + ETA)
+;  Two paths, from the last call card:
+;  Checked in (driver is empty): goes straight to Updates (key 4), no Carrier
+;     Information edit. Update Type = Status Update - Checked In, ticks
+;     Driver's Empty, ticks Same as Booked Information, Contact Method = Phone,
+;     Contact Person, empty date / time / city, driver info, tractor, trailer
+;     (equipment only if Same as Booked didn't tick), Additional Information = note.
+;  Otherwise (Carrier Information tab open): EDIT, Driver 1 Name / Phone,
+;     Tractor and Trailer (each box found by its label); asks you, then SAVE.
+;     Then key 4 (Updates), Update Type = Update Requested, Contact Method =
+;     Phone, Contact Person = Dispatcher, Current Status, Additional
+;     Information = the note.
 ;  The update itself is left for you to check and Save.
 ; =====================================================================
 FillSystem() {
@@ -8146,94 +8151,126 @@ FillSystem() {
 
     ; 1) Carrier Information tab: EDIT, then each box is found by its label
     ;    (the box is right under its label) and typed into
-    if !UiaClickWait("i)^\s*edit\s*$", [50000, 50005, 50020], "", 1500)
-        return FillStop("Couldn't find EDIT under Driver Information. Open the Carrier Information tab first.")
-    if !WaitBox("i)^Driver\s*1\s*Name\b", 3000)          ; the boxes are there: go (no fixed wait)
-        Sleep(400)
-    bad := FormFillMany([["i)^Driver\s*1\s*Name\b", c["driver"]], ["i)^Driver\s*1\s*Phone\b", phone]
-              , ["i)^Driver\s*2\s*Name\b", c["driver2"]], ["i)^Driver\s*2\s*Phone\b", phone2]
-              , ["i)^Tractor\s*Number\b", c["truck"]], ["i)^Trailer\s*Number\b", c["trailer"]]])
-    for rx in bad {
-        if InStr(rx, "2") {                          ; no Driver 2 box on this page: carry on, tell you at the end
-            missed2 := true
-            continue
+    empty := (c["state"] = "on site")                          ; checked in: nothing to save on Carrier Information
+    if !empty {
+        if !UiaClickWait("i)^\s*edit\s*$", [50000, 50005, 50020], "", 1500)
+            return FillStop("Couldn't find EDIT under Driver Information. Open the Carrier Information tab first.")
+        if !WaitBox("i)^Driver\s*1\s*Name\b", 3000)          ; the boxes are there: go (no fixed wait)
+            Sleep(400)
+        bad := FormFillMany([["i)^Driver\s*1\s*Name\b", c["driver"]], ["i)^Driver\s*1\s*Phone\b", phone]
+                  , ["i)^Driver\s*2\s*Name\b", c["driver2"]], ["i)^Driver\s*2\s*Phone\b", phone2]
+                  , ["i)^Tractor\s*Number\b", c["truck"]], ["i)^Trailer\s*Number\b", c["trailer"]]])
+        for rx in bad {
+            if InStr(rx, "2") {                          ; no Driver 2 box on this page: carry on, tell you at the end
+                missed2 := true
+                continue
+            }
+            return FillStop("Couldn't find the box for '" RegExReplace(rx, "i\)|\^|\$|\\s\*|\\b", " ") "'. Nothing saved.")
         }
-        return FillStop("Couldn't find the box for '" RegExReplace(rx, "i\)|\^|\$|\\s\*|\\b", " ") "'. Nothing saved.")
+        page := WinExist("A")
+        ans := MsgBox((IsSet(missed2) ? "Couldn't find the Driver 2 boxes - add driver 2 yourself.`n`n" : "") "Driver info is filled in. Check it on the page.`n`nYes = Save, then fill the update`nNo = stop here (nothing saved)"
+            , "Fill our system - load " c["load"], "YesNo Iconi 0x40000")
+        try WinActivate("ahk_id " page)
+        Sleep(300)
+        if (ans != "Yes")
+            return FillStop("Stopped before saving. The note is copied.")
+        if !UiaClickWait("i)^save$", [50000], "", 1500)
+            return FillStop("Filled, but couldn't find SAVE. Press Save yourself.")
+        Sleep(700)                                             ; let it save before switching tabs
     }
-    page := WinExist("A")
-    ans := MsgBox((IsSet(missed2) ? "Couldn't find the Driver 2 boxes - add driver 2 yourself.`n`n" : "") "Driver info is filled in. Check it on the page.`n`nYes = Save, then fill the update`nNo = stop here (nothing saved)"
-        , "Fill our system - load " c["load"], "YesNo Iconi 0x40000")
-    try WinActivate("ahk_id " page)
-    Sleep(300)
-    if (ans != "Yes")
-        return FillStop("Stopped before saving. The note is copied.")
-    if !UiaClickWait("i)^save$", [50000], "", 1500)
-        return FillStop("Filled, but couldn't find SAVE. Press Save yourself.")
-    Sleep(700)                                                 ; let it save before switching tabs
+    pre := empty ? "" : "Saved. "
 
     ; 2) Updates (key 4). Two kinds:
     ;    driver is empty (card: Checked in) -> Status Update - Checked In, Driver's Empty,
-    ;        empty date / time / city / equipment, driver info, additional information
+    ;        Same as Booked Information, Phone, empty date / time / city, driver info, additional information
     ;    otherwise -> Update Requested, Phone, Dispatcher, Current Status = Awaiting Response
-    empty := (c["state"] = "on site")
     OPT := [50007, 50011, 50020, 50000, 50026]                 ; list item / menu item / text / button / group
     Send("4")
     if !WaitLabel("i)^Update\s*Type", 2500) {                ; tab didn't open yet: one more press
         Send("4")
         if !WaitLabel("i)^Update\s*Type", 3000)
-            return FillStop("Saved. Couldn't find Update Type on the Updates tab - the note is copied.")
+            return FillStop(pre "Couldn't find Update Type on the Updates tab - the note is copied.")
     }
     if !UiaClickWait("i)^Update\s*Type", [50020], "below", 1000)
-        return FillStop("Saved. Couldn't open Update Type - the note is copied.")
+        return FillStop(pre "Couldn't open Update Type - the note is copied.")
+    Sleep(500)                                                 ; let the list settle before picking
     missed := []
+    sameBooked := false
     if empty {
         if !(UiaClickWait("i)Status\s*Update.*Checked\s*In", OPT, "", 2500) || UiaClick("i)^Checked\s*In$", OPT))
-            return FillStop("Saved. Couldn't find 'Status Update - Checked In' in the list - the note is copied.")
-        ; the box right under Update Type: Driver's Empty (it shows up after the pick)
-        got := false
-        Loop 15 {
-            Sleep(120)
-            if (got := NextBoxBelow("i)^Update\s*Type"))
-                break
+            return FillStop(pre "Couldn't find 'Status Update - Checked In' in the list - the note is copied.")
+        Sleep(600)                                             ; let Front re-render after the pick
+        Sleep(800)                                             ; the checkboxes show up after the pick
+        ; Driver's Empty checkbox; if it isn't a checkbox, the box right under Update Type
+        tk := UiaTick("i)^Drivers?'?s?\s*(is\s*)?Empty$")
+        if (tk = 2)
+            missed.Push("check Driver's Empty is ticked")
+        if !tk {
+            got := false
+            Loop 15 {
+                Sleep(120)
+                if (got := NextBoxBelow("i)^Update\s*Type"))
+                    break
+            }
+            if !got
+                missed.Push("Driver's Empty")
+            else {
+                Sleep(500)                                     ; let the list settle before picking
+                if !UiaClickWait("i)^Drivers?'?s?\s*(is\s*)?Empty$", OPT, "", 2000) {
+                    SendText("Driver"), Sleep(250), Send("{Enter}")
+                }
+                Sleep(600)
+            }
         }
-        if !got
-            missed.Push("Driver's Empty")
-        else if !UiaClickWait("i)^Drivers?'?s?\s*(is\s*)?Empty$", OPT, "", 2000) {
-            SendText("Driver"), Sleep(250), Send("{Enter}")
-        }
+        Sleep(300)
+        tk := UiaTick("i)Same\s*as\s*Booked")
+        sameBooked := (tk = 1)                                 ; unsure tick: fill equipment too
+        if !tk
+            missed.Push("Same as Booked Information")
+        else if (tk = 2)
+            missed.Push("check Same as Booked is ticked")
+        Sleep(300)
     } else {
         if !UiaClickWait("i)^Update\s*Requested$", OPT, "", 2500)
-            return FillStop("Saved. Couldn't find 'Update Requested' in the list - the note is copied.")
+            return FillStop(pre "Couldn't find 'Update Requested' in the list - the note is copied.")
+        Sleep(600)
     }
 
     ; 3) Contact Method = Phone (both kinds)
     if UiaClickWait("i)^Contact\s*Method", [50020], "below", 2500) {
+        Sleep(500)                                             ; let the list settle before picking
         if !UiaClickWait("i)^Phone$", OPT, "", 1500) {
             SendText("Phone"), Sleep(250), Send("{Enter}")
         }
-        Sleep(150)
+        Sleep(600)
     } else
         missed.Push("Contact Method")
 
     if empty {
-        ; 4a) everything else in one go: contact person, when / where empty, equipment, driver info
+        ; 4a) everything else in one go: contact person, when / where empty, driver info
         when := EmptyWhen(c["emptyTime"])
         for rx in FormFillMany([["i)^Contact\s*Person", "Dispatcher"]
                   , ["i)^(Empty\s*)?Date\b", when.date], ["i)^(Empty\s*)?Time\b", when.time]
-                  , ["i)^Empty\s*(City|Location)", c["emptyCity"]], ["i)^Equipment", c["equipment"]]
+                  , ["i)^Empty\s*(City|Location)", c["emptyCity"]]
                   , ["i)^Driver\s*1?\s*Name\b", c["driver"]], ["i)^Driver\s*1?\s*Phone\b", phone]
                   , ["i)^Tractor\s*Number\b", c["truck"]], ["i)^Trailer\s*Number\b", c["trailer"]]])
             missed.Push(rx)
+        ; equipment only when Same as Booked didn't tick (booked equipment covers it otherwise)
+        if !sameBooked {
+            for rx in FormFillMany([["i)^Equipment", c["equipment"]]])
+                missed.Push(rx)
+        }
         ; (Flag Load: skipped on purpose)
     } else {
         for rx in FormFillMany([["i)^Contact\s*Person", "Dispatcher"]])
             missed.Push(rx)
         ; 4b) Current Status: No Answer -> Awaiting Response
         if UiaClickWait("i)^Current\s*Status", [50020], "below", 1500) {
+            Sleep(500)                                         ; let the list settle before picking
             if !UiaClickWait("i)^Awaiting\s*Response$", OPT, "", 1500) {
                 SendText("Awaiting"), Sleep(250), Send("{Enter}")
             }
-            Sleep(150)
+            Sleep(600)
         } else
             missed.Push("Current Status")
     }
@@ -8867,6 +8904,102 @@ UiaClick(rx, types, where := "") {
         return true
     }
     return false
+}
+
+; Ticks a checkbox (or radio button) by its label. Waits up to ms for it to show up,
+; reads its state first (already on = leave it), clicks it if off, then checks again.
+; If no checkbox can be read, falls back to clicking its label text (a label toggles its box).
+; Returns 1 = ticked for sure, 2 = clicked but couldn't confirm, 0 = not found / still off.
+UiaTick(rx, ms := 2500) {
+    static uia := 0
+    end := A_TickCount + ms
+    Loop {
+        for typ in [50002, 50013, 0] {
+            if (typ = 0) {                                       ; last resort, only once the time is up
+                if (A_TickCount <= end)
+                    continue
+                typ := 50020
+            }
+            hit := 0
+            try {
+                if !uia
+                    uia := ComObject("{ff48dba4-60ef-4201-aa87-54103eef594e}", "{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}")
+                root := 0
+                ComCall(6, uia, "ptr", WinExist("A"), "ptr*", &root)
+                v := Buffer(24, 0), cond := 0, arr := 0, n := 0
+                NumPut("ushort", 3, v, 0), NumPut("int", typ, v, 8)
+                ComCall(23, uia, "int", 30003, "ptr", v, "ptr*", &cond)
+                ComCall(6, root, "int", 4, "ptr", cond, "ptr*", &arr)
+                ComCall(3, arr, "int*", &n)
+                Loop Min(n, 600) {
+                    e := 0, b := 0, nm := "", off := 0
+                    ComCall(4, arr, "int", A_Index - 1, "ptr*", &e)
+                    try {
+                        ComCall(23, e, "ptr*", &b)
+                        nm := b ? Trim(StrGet(b), " `t*") : ""
+                        if b
+                            DllCall("OleAut32\SysFreeString", "ptr", b)
+                        ComCall(38, e, "int*", &off)             ; IsOffscreen
+                    }
+                    if (!hit && !off && nm != "" && RegExMatch(nm, rx))
+                        hit := e
+                    else
+                        ObjRelease(e)
+                }
+                ObjRelease(arr), ObjRelease(cond), ObjRelease(root)
+            }
+            if !hit
+                continue
+            st := -1
+            if (typ != 50020) {
+                st := UiaToggleState(hit)
+                if (st = 1) {
+                    ObjRelease(hit)
+                    Log("fill: already ticked " rx)
+                    return 1
+                }
+            }
+            try {
+                r := Buffer(16, 0)
+                ComCall(43, hit, "ptr", r)                       ; BoundingRectangle
+                x := (NumGet(r, 0, "Int") + NumGet(r, 8, "Int")) // 2, y := (NumGet(r, 4, "Int") + NumGet(r, 12, "Int")) // 2
+                mx := CursorX(), my := CursorY()
+                DllCall("SetCursorPos", "Int", x, "Int", y)
+                Sleep(30)
+                Click()
+                DllCall("SetCursorPos", "Int", mx, "Int", my)
+            }
+            Sleep(300)
+            st2 := (typ != 50020) ? UiaToggleState(hit) : -1
+            ObjRelease(hit)
+            Log("fill: clicked tick " rx " (was " st ", now " st2 ")")
+            if (typ = 50020)
+                return 2                                         ; label clicked, state can't be read: unsure
+            if (st2 = 1)
+                return 1
+            if (st2 = -1)
+                return 2                                         ; clicked but state unreadable: unsure
+            return false
+        }
+        if (A_TickCount > end)
+            return false
+        Sleep(100)
+    }
+}
+; Toggle state of an element: 1 = on, 0 = off, 2 = indeterminate, -1 = can't read.
+UiaToggleState(el) {
+    st := -1
+    try {
+        pat := 0
+        ComCall(16, el, "int", 10015, "ptr*", &pat)              ; GetCurrentPattern(TogglePattern)
+        if pat {
+            s := 0
+            ComCall(4, pat, "int*", &s)                          ; get_CurrentToggleState
+            ObjRelease(pat)
+            st := s
+        }
+    }
+    return st
 }
 
 
