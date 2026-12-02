@@ -4911,7 +4911,8 @@ StrJoin(arr, sep) {
 ;  Never during the first-run tour, never on top of a call card or send-confirmation box.
 ; =====================================================================
 MODAL_N := 0                                              ; open call card / confirmation box / detention / layover cards
-RECAP := {wgui: "", dgui: "", left: 0, tries: 0}
+RECAP := {wgui: "", dgui: "", left: 0, tries: 0, whome: 0, wleft: 0, wact: false, dx: 0}
+OnMessage(0x202, RecapClickAny)                           ; WM_LBUTTONUP: backup way to close a recap card
 
 ; Waits for a card to close and counts it as open meanwhile (so a recap never lands on top of it).
 ModalWait(hwnd) {
@@ -5047,20 +5048,24 @@ RecapWeekly(force := false) {
     g.MarginX := 0, g.MarginY := 0
     g.AddText("x0 y0 w" W " h5 Background" UI_ACCENT)
     g.SetFont("s9 w700 c" UI_ACCENT, "Segoe UI")
-    g.AddText("x" X " y18 w" (W - 2 * X), "LAST WEEK  ·  " rangeTxt)
+    g.AddText("x" X " y18 w" (W - 2 * X - 40), "LAST WEEK  ·  " rangeTxt)
     g.SetFont("s16 w700 c" UI_TEXT, "Segoe UI")
-    g.AddText("x" X " y36 w" (W - 2 * X), "Your week on the board")
-    cw := 98
+    g.AddText("x" X " y38 w" (W - 2 * X - 40) " h32 +0x200", "Your week on the board")
+    g.SetFont("s12 w700 c" UI_DIM, "Segoe UI")
+    g.AddText("x" (W - 44) " y12 w32 h32 Center +0x200 +0x100", "✕").OnEvent("Click", (*) => RecapWeeklyDone("✕"))   ; always-there close
+    tw := (W - 2 * X - 10) // 2, th := 74
     for i, mt in mets {
-        x := X + (i - 1) * (cw + 6), dl := RecapDelta(mt[1], cur[mt[1]], prv[mt[1]])
-        g.SetFont("s15 w700 c" UI_TEXT, "Segoe UI")
-        g.AddText("x" x " y84 w" cw " h34 Center +0x200 Background" UI_PANEL, RecapFmt(mt[1], cur[mt[1]]))
-        g.SetFont("s8 w600 c" UI_DIM, "Segoe UI")
-        g.AddText("x" x " y118 w" cw " h18 Center +0x200 Background" UI_PANEL, mt[2])
-        g.SetFont("s8 w700 c" dl[2], "Segoe UI")
-        g.AddText("x" x " y136 w" cw " h22 Center +0x200 Background" UI_PANEL, dl[1])
+        x := X + Mod(i - 1, 2) * (tw + 10), ty := 82 + ((i - 1) // 2) * (th + 10)
+        dl := RecapDelta(mt[1], cur[mt[1]], prv[mt[1]])
+        TileBgPic(g, [], x, ty, tw, th)                        ; rounded tile
+        g.SetFont("s8 w700 c" UI_DIM, "Segoe UI")
+        g.AddText("x" (x + 14) " y" (ty + 8) " w" (tw - 28) " h16 +0x200 +0x100 Background" UI_PANEL, mt[2])
+        g.SetFont("s16 w700 c" UI_TEXT, "Segoe UI")
+        g.AddText("x" (x + 14) " y" (ty + 24) " w" (tw - 28) " h30 +0x200 +0x100 Background" UI_PANEL, RecapFmt(mt[1], cur[mt[1]]))
+        g.SetFont("s9 w700 c" dl[2], "Segoe UI")
+        g.AddText("x" (x + 14) " y" (ty + 52) " w" (tw - 28) " h18 +0x200 +0x100 Background" UI_PANEL, dl[1])
     }
-    y := 174
+    y := 82 + 2 * (th + 10) + 6
     if keys.Length {
         g.SetFont("s8 w700 c" UI_DIM, "Segoe UI")
         g.AddText("x" X " y" y " w" (W - 2 * X), "TOP HOTKEYS")
@@ -5088,23 +5093,80 @@ RecapWeekly(force := false) {
     y += 52
     bw := (W - 2 * X - 12) // 2
     g.SetFont("s10 w600 cFFFFFF", "Segoe UI")
-    g.AddText("x" X " y" y " w" bw " h36 Center +0x200 Background" UI_ACCENT, "Open Home").OnEvent("Click", (*) => (Close(), RecapOpenHome()))
-    g.SetFont("s10 w600 c" UI_DIM, "Segoe UI")
-    g.AddText("x" (X + bw + 12) " y" y " w" bw " h36 Center +0x200 Background" UI_PANEL, "Close").OnEvent("Click", Close)
-    g.OnEvent("Escape", Close)
-    g.OnEvent("Close", Close)
+    hm := g.AddText("x" X " y" y " w" bw " h36 Center +0x200 +0x100 Background" UI_ACCENT, "Open Home")
+    hm.OnEvent("Click", RecapWeeklyHome)
+    RECAP.whome := hm.Hwnd
+    g.SetFont("s10 w600 c" UI_TEXT, "Segoe UI")
+    TileBgPic(g, [], X + bw + 12, y, bw, 36)
+    g.AddText("x" (X + bw + 12) " y" y " w" bw " h36 Center +0x200 +0x100 Background" UI_PANEL, "Close").OnEvent("Click", (*) => RecapWeeklyDone("Close button"))
+    g.OnEvent("Escape", (*) => RecapWeeklyDone("Esc (gui)"))
+    g.OnEvent("Close", (*) => RecapWeeklyDone("window close"))
     H := y + 36 + 22
     Rounded(g.Hwnd)
     FrontScreen(&l, &t, &r, &bt)
     sw := Round(W * A_ScreenDPI / 96), sh := Round(H * A_ScreenDPI / 96)
+    RECAP.wleft := 60000, RECAP.wact := false
     g.Show("NA x" (l + (r - l - sw) // 2) " y" (t + (bt - t - sh) // 2) " w" W " h" H)   ; NA: never grabs focus from a timer
-    GlassPopup(g)
+    ; no GlassPopup here: solid rounded card, nothing sits between the mouse and the buttons
+    try {
+        HotIf(RecapCardUp)
+        Hotkey("~Escape", (*) => RecapEscape(), "On")
+    }
+    HotIf()
+    SetTimer(RecapWeeklyTick, 250)
+    Log("recap: shown")
     return true
-
-    Close(*) {
-        try g.Destroy()
-        if (RECAP.wgui = g)
-            RECAP.wgui := ""
+}
+RecapCardUp(*) => IsObject(RECAP.wgui) || IsObject(RECAP.dgui)
+RecapEscape() {
+    if IsObject(RECAP.wgui)
+        SetTimer(() => RecapWeeklyDone("Esc hotkey"), -10)
+    if IsObject(RECAP.dgui)
+        SetTimer(() => RecapDailyClose("Esc hotkey"), -10)
+}
+; Every way of closing the weekly card ends here.
+RecapWeeklyDone(how := "?") {
+    SetTimer(RecapWeeklyTick, 0)
+    if !IsObject(RECAP.wgui)
+        return
+    g := RECAP.wgui
+    RECAP.wgui := ""
+    try g.Destroy()
+    Log("recap: closed via " how)
+}
+RecapWeeklyHome(*) {
+    RecapWeeklyDone("Open Home")
+    RecapOpenHome()
+}
+; Waits for the mouse: first time it is over the card the card is activated (so Esc works); closes itself after 60 s.
+RecapWeeklyTick() {
+    if !IsObject(RECAP.wgui)
+        return SetTimer(RecapWeeklyTick, 0)
+    try {
+        hw := RECAP.wgui.Hwnd
+        if !WinExist("ahk_id " hw)
+            return RecapWeeklyDone("window gone")
+        MouseGetPos(, , &win)
+        if (win = hw)                                    ; mouse on the card: no countdown (never grabs focus; Esc works via the hotkey)
+            return
+    } catch
+        return RecapWeeklyDone("tick error")
+    RECAP.wleft -= 250
+    if (RECAP.wleft <= 0)
+        RecapWeeklyDone("60 s timeout")
+}
+; Any click on the card (except Open Home, which does its own thing) closes it; daily card: ✕ closes, anywhere else opens Home.
+RecapClickAny(wParam, lParam, msg, hwnd) {
+    try {
+        root := DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr")
+        if (IsObject(RECAP.wgui) && root = RECAP.wgui.Hwnd && hwnd != RECAP.whome)
+            SetTimer(() => RecapWeeklyDone("click"), -10)
+        else if (IsObject(RECAP.dgui) && root = RECAP.dgui.Hwnd) {
+            if (hwnd = RECAP.dx)
+                SetTimer(() => RecapDailyClose("✕"), -10)
+            else
+                SetTimer(RecapDailyClick, -10)
+        }
     }
 }
 
@@ -5163,7 +5225,7 @@ RecapDaily() {
     g.SetFont("s8 w700 c" UI_ACCENT, "Segoe UI")
     ctls.Push(g.AddText("x" X " y12 w150", "YESTERDAY"))
     g.SetFont("s7 w400 c" UI_DIM, "Segoe UI")
-    ctls.Push(g.AddText("x" (W - X - 150) " y13 w150 Right", "click to open Home"))
+    ctls.Push(g.AddText("x" (W - X - 170) " y13 w150 Right", "click to open Home"))
     for i, mt in mets {
         x := X + (i - 1) * (cw + 6), now := RecapAt(ser[mt[1]], ya), dl := RecapDelta(mt[1], now, RecapAt(ser[mt[1]], pa))
         g.SetFont("s14 w700 c" UI_TEXT, "Segoe UI")
@@ -5175,15 +5237,22 @@ RecapDaily() {
     }
     g.SetFont("s9 w400 c" UI_TEXT, "Segoe UI")
     ctls.Push(g.AddText("x" X " y110 w" (W - 2 * X) " h40", RecapTip(daily)))
-    for c in ctls
-        c.OnEvent("Click", RecapDailyClick)
+    ; clicks are handled by RecapClickAny (WM_LBUTTONUP): ✕ closes at once, anywhere else opens Home
+    g.SetFont("s10 w700 c" UI_DIM, "Segoe UI")
+    dxc := g.AddText("x" (W - 32) " y6 w26 h24 Center +0x200 +0x100", "✕")
+    dxc.OnEvent("Click", (*) => RecapDailyClose("✕"))      ; fallback; safe if RecapClickAny also closes it
+    RECAP.dx := dxc.Hwnd
     H := 160
     Rounded(g.Hwnd)
     FrontScreen(&l, &t, &r, &bt)
     sw := Round(W * A_ScreenDPI / 96), sh := Round(H * A_ScreenDPI / 96), pad := Round(16 * A_ScreenDPI / 96)
     g.Show("NA x" (r - sw - pad) " y" (bt - sh - pad) " w" W " h" H)   ; NA: shown without stealing focus
-    GlassPopup(g)                                            ; glass theme: see-through like the menu
-    RECAP.left := 10000
+    RECAP.left := 10000                                      ; (no GlassPopup: solid card, clicks always reach it)
+    try {
+        HotIf(RecapCardUp)
+        Hotkey("~Escape", (*) => RecapEscape(), "On")
+    }
+    HotIf()
     SetTimer(RecapDailyTick, 250)
     return true
 }
@@ -5191,8 +5260,10 @@ RecapDailyClick(*) {
     RecapDailyClose()
     RecapOpenHome()
 }
-RecapDailyClose() {
+RecapDailyClose(how := "") {
     SetTimer(RecapDailyTick, 0)
+    if (how != "" && IsObject(RECAP.dgui))
+        Log("recap: daily closed via " how)
     if IsObject(RECAP.dgui)
         try RECAP.dgui.Destroy()
     RECAP.dgui := ""
