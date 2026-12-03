@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Fixed:** detention (Ctrl+Alt+D) now starts counting at the appointment
+  time, not when an early driver arrived. Example: appt 11:00, arrived 10:25,
+  left 14:15 → 1 hr 15 min billed, not 1 hr 50 min. The card shows the early
+  time as "not billed".
+- **Changed:** the detention email is simpler: Appointment, Arrival,
+  Departure, Detention Hours, Total (no more "Total Time Spent On-Site").
+
 - **New:** call card *Calc ETA* button: works out the ETA to pickup from the
   miles and empty time at 50 mph (with breaks for solo drivers).
 - **New:** type *now* as the empty time (or click the *now* link) and it

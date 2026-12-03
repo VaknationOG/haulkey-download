@@ -753,7 +753,7 @@ Detention() {
     RATE := pod.rate                                                  ; this request only
     BackToFront()                                                     ; the card had the focus
 
-    mins := 0, billMin := 0, amount := 0, startMin := 0
+    mins := 0, billMin := 0, amount := 0, startMin := 0, billFrom := 0
     try {
         startMin := ToMinutes(arr)
         mins := ToMinutes(dep) - startMin
@@ -761,18 +761,33 @@ Detention() {
             mins += 1440
         total := HrsMin(mins)
 
+        ; the detention clock starts at the appointment (start of a window), or at
+        ; arrival if the driver came after it: early arrival time is never billed
+        billFrom := mins
+        if RegExMatch(appt, "i)(\d{1,2}:\d{2}\s*(?:AM|PM)?)", &am) {
+            early := ToMinutes(am[1]) - startMin          ; minutes the driver was early
+            if (early < -720)                              ; appointment just after midnight
+                early += 1440
+            else if (early > 720)                          ; arrival just after midnight, appt before
+                early -= 1440
+            if (early > 0)
+                billFrom := Max(0, mins - early)
+        }
         ; everything after the free hours is billed by the minute
-        billMin := Max(0, mins - FREE_HOURS * 60)
+        billMin := Max(0, billFrom - FREE_HOURS * 60)
         amount := Round(billMin * RATE / 60, 2)
-        if (billMin > 0)
-            charge := "$" Money(amount) " (" HrsMin(billMin) " @ $" RATE "/hr)"
-        else
-            charge := "$0 (Under " FREE_HOURS " free hrs)"
+        if (billMin > 0) {
+            detHrs := HrsMin(billMin) " @ $" RATE "/hr"
+            charge := "$" Money(amount)
+        } else {
+            detHrs := "0 (under " FREE_HOURS " free hrs)"
+            charge := "$0"
+        }
 
         arrShown := PadTime(arr)
         depShown := PadTime(dep)
     } catch {
-        total := charge := "Pending verification"
+        total := detHrs := charge := "Pending verification"
         arrShown := arr
         depShown := dep
     }
@@ -780,7 +795,7 @@ Detention() {
     subject := BuildSubject(info, "DETENTION REQUEST" . (info.load != "" ? " - Load #" info.load : ""))
 
     ; To = customer (Ordered By + Primary Contact), no CC, greeting uses the Ordered By first name
-    ClockStart("Detention request...", startMin, mins, billMin, amount)   ; punch clock + piggy bank
+    ClockStart("Detention request...", Mod(startMin + mins - billFrom, 1440), billFrom, billMin, amount)   ; punch clock from the appointment (early time left out)
     greetName := FirstName(info.ordFull)
     OpenDraft(CustomerEmails(info), "", subject, greetName)
     TruckStep("Typing detention details...")
@@ -790,11 +805,11 @@ Detention() {
 
     ; Pasted as HTML: labels bold, values highlighted yellow,
     ; and the amount requested bold + highlighted so it stands out
-    html := "• <b>Scheduled Appointment:</b> " . Hl(appt)
-          . "<br>• <b>Driver Arrival:</b> " . Hl(arrShown)
-          . "<br>• <b>Driver Departure:</b> " . Hl(depShown)
-          . "<br>• <b>Total Time Spent On-Site:</b> " . Hl(total)
-          . "<br>• <b>Detention Requested:</b> " . Hl("<b>" charge "</b>")
+    html := "• <b>Appointment:</b> " . Hl(appt)
+          . "<br>• <b>Arrival:</b> " . Hl(arrShown)
+          . "<br>• <b>Departure:</b> " . Hl(depShown)
+          . "<br>• <b>Detention Hours:</b> " . Hl(detHrs)
+          . "<br>• <b>Total:</b> " . Hl("<b>" charge "</b>")
           . "<br><br>Please see the bills attached and let us know if you need anything else."
     SetHtmlClipboard(html)
     Short()
@@ -6374,7 +6389,14 @@ DetentionCard(where, appt, place, sides := "") {
                 mins := d - a
                 if (mins <= 0)
                     mins += 1440
-                bill := Max(0, mins - FREE_HOURS * 60)
+                early := (win.s >= 0) ? win.s - a : 0          ; clock starts at the appointment, not an early arrival
+                if (early < -720)
+                    early += 1440
+                else if (early > 720)
+                    early -= 1440
+                bill := Max(0, mins - Max(0, early) - FREE_HOURS * 60)
+                if (early > 0)
+                    notes[1].Value := "Early " HrsMin(early) " · not billed (clock starts " Clock(win.s) ")"
                 onSite.Value := HrsMin(mins)
                 billTxt.Value := HrsMin(bill) "   ×"
                 total.Opt("c" UI_GOLD "")
