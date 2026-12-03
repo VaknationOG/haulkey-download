@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **New:** call card *Calc ETA* button: works out the ETA to pickup from the
+  miles and empty time at 50 mph (with breaks for solo drivers).
+- **New:** type *now* as the empty time (or click the *now* link) and it
+  uses the current time; the real time is saved, never the word "now".
+
+- **Changed:** Fill our system (Ctrl+Alt+V) after a *Checked in* call goes
+  straight to Updates (no Carrier Information edit). It picks *Status
+  Update: Checked In* and ticks *Driver Empty*. New **Same as booked**
+  switch on the call card (on by default): on = Fill ticks *Same As Booked
+  Information* and leaves driver, truck and equipment to the form; off = Fill
+  types them in and picks the equipment from its list. Empty city: types it,
+  waits for the suggestions and picks the right one. Longer waits so Front keeps up.
+
 - **Fixed:** the see-through glass is back to the 1.0.0 look. No more lag
   when you drag the menu, and charts are solid again.
 - **New:** the background picture works in every see-through mode, Simple
