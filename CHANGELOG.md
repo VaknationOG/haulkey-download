@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **New:** Ctrl+Alt+R is smart: it writes "thank you for hauling" when a POD
+  or BOL is attached in the open email, otherwise "thank you for the update",
+  and tells you which and why. Ctrl+Alt+E still always writes "update".
+- **New:** the Ctrl+Alt+X list reads the open email and puts the best reply
+  on top (lumper, POD, detention, ETA…). Type to filter, Enter picks the top
+  one, your usual picks move up, ★ marks the last one. Number keys keep
+  their fixed slots.
+
+- **Fixed:** the call note only says the driver is aware of special services /
+  requirements / load notes when the load really has some (an empty box no
+  longer counts the next label as text).
+
+- **New:** *Lumper request* in the Ctrl+Alt+X list: enter the amount, pick
+  EFS / Comcheck / Relay, and Haulkey drafts the email to your Relay/Comcheck
+  address (set it once in Settings). You press Send.
+- **Changed:** POD forward (Ctrl+Alt+F) only shows the recipient check when
+  something looks off (no address, bad address, more than 3, no load number).
+
+- **Fixed:** call card with the same empty and pickup city: 0 miles is fine
+  now (no error), and *Open map* fills 0 instead of opening a broken route.
+
+- **New:** three dashboard templates where every chart answers a question.
+  *My day*: pace vs a usual weekday, reach rate (calls answered), work mix.
+  *My week*: this week vs last, best hours, stacked day-by-type columns.
+  *Money & time*: detention $ this month, late vs detention, time saved.
+- **New:** chart types Stacked columns, Total + area, Pace, Week vs week and
+  Reach rate, plus "Running total of…" metrics and a "This month" range.
+- **New:** the tile ••• menu and Templates menu match Haulkey's look, with
+  little chart previews, and the animations keep running while they're open.
+
 - **Fixed:** detention (Ctrl+Alt+D) now starts counting at the appointment
   time, not when an early driver arrived. Example: appt 11:00, arrived 10:25,
   left 14:15 → 1 hr 15 min billed, not 1 hr 50 min. The card shows the early

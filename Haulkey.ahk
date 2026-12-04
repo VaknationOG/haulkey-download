@@ -41,8 +41,8 @@ global HAULKEY_VERSION := "1.0.0"
 ;
 ;  HOTKEYS (Front in Edge). Defaults - change them in Menu > Shortcuts.
 ;   REPLIES (you press send)
-;    Ctrl+Alt+R   Received, thank you for hauling
-;    Ctrl+Alt+E   Received, thank you for the update
+;    Ctrl+Alt+R   Received, thank you (smart: hauling if a POD is there, else update)
+;    Ctrl+Alt+E   Received, thank you for the update (manual)
 ;    Ctrl+Alt+C   Thank you for confirming... empty / on site  (press E or O)
 ;    Ctrl+Alt+N   Couldn't reach you, call my direct number
 ;   REQUESTS
@@ -154,8 +154,8 @@ MButton Up::return
 ; ---------- HOTKEYS (Edge only) ----------
 ; These can be changed in Menu > Shortcuts (click a key). Defaults below.
 ; id: [default keys, what it runs, name]
-BINDS_DEF := Map("reply",      ["^!r", (*) => Guarded(PodReply),      "Received, thank you for hauling"]
-               , "replyupd",   ["^!e", (*) => Guarded(UpdateReply),   "Received, thank you for the update"]
+BINDS_DEF := Map("reply",      ["^!r", (*) => Guarded(PodReply),      "Received, thank you (smart: hauling or update)"]
+               , "replyupd",   ["^!e", (*) => Guarded(UpdateReply),   "Received, thank you for the update (manual)"]
                , "forward",    ["^!f", (*) => Guarded(PodForward),    "Forward the POD"]
                , "sendsnooze", ["^!s", (*) => SnoozeKey(),            "Send & snooze"]
                , "snooze",     ["^!z", (*) => SnoozeOnlyKey(),        "Snooze (no message)"]
@@ -246,15 +246,52 @@ ReleaseModifiers() {
 ;  HOTKEY ACTIONS
 ; =====================================================================
 
-; Reply to the carrier. Typed only, you press send.
+; Smart reply (Ctrl+Alt+R): reads the open conversation and types "thank you for
+; hauling" when a POD/BOL is there, otherwise "thank you for the update".
+; Can't read Front = hauling (the old behaviour). Typed only, you press send.
 PodReply() {
+    txt := ""
+    try txt := ScreenText()                   ; read first, nothing is clicked
+    kind := ["hauling", "couldn't read the email"]
+    if (txt != "")
+        kind := ReplyKind(txt)
+    key := kind[1] = "update" ? "replyupd" : "reply"
+    try TrayTip(kind[1] = "update" ? "No POD found, so: thank you for the update" : (txt = "" ? "Couldn't read the email, so: thank you for hauling" : "POD found, so: thank you for hauling"), "Haulkey", "Iconi Mute")
     TruckStart("Replying to carrier...", 2)
     OpenReply(KEY_REPLY)                      ; wait for the reply box
     TruckStep("Typing reply...")
     StartOfBody()
-    TypeText("reply")
+    TypeText(key)
     Stat("reply")
     TruckDone("Reply ready - press send")
+}
+
+; "hauling" when the conversation shows a POD / BOL / delivery proof, else "update".
+; Returns [kind, short reason]. Whole words only, so "pod" inside other words doesn't count.
+ReplyKind(txt) {
+    why := PodEvidence(txt)
+    if (why != "")
+        return ["hauling", why]
+    return ["update", "no POD or BOL attached"]
+}
+
+; Real proof of delivery in the open conversation: a POD/BOL-like file name, "attached" next
+; to POD/BOL, or "signed POD/BOL". Our own request lines ("please send the POD") don't count.
+; Returns a short reason, or "" when there is none.
+PodEvidence(txt) {
+    doc := "(POD|BOL|proof\s+of\s+delivery|bill\s+of\s+lading)"
+    for line in StrSplit(txt, "`n", "`r") {
+        if RegExMatch(line, "i)(please|kindly)\s+(send|provide)|send\s+us|\bneed\b.{0,20}\b" doc)   ; our own request line...
+            && !RegExMatch(line, "i)\b(attached|attaching|here is|here's)\b")                     ; ...unless it also has the file ("attached as requested")
+            continue
+        if RegExMatch(line, "i)(?<![A-Za-z])(pod|bol|delivery)(?![A-Za-z])[\w\- ]*\.(pdf|jpe?g|png|heic|tiff?)\b")
+            return "POD/BOL file attached"
+        if RegExMatch(line, "i)\b(attached|attaching|here is|here's|see attached)\b.{0,30}\b" doc "\b|\b" doc "\b.{0,30}\b(attached|attaching)\b")
+            return "POD/BOL attached"
+        if RegExMatch(line, "i)\bsigned\s+" doc "\b")
+            return "signed POD/BOL"
+    }
+    return ""
 }
 
 ; Reply: received, thank you for the update. Typed only, you press send.
@@ -277,12 +314,19 @@ PodForward() {
         return
     }
 
-    info := ""
-    for addr in toList
-        info .= (A_Index > 1 ? "`n" : "") addr
-    if (Popup("Forward the POD to:", info, "", true) != "ok") {
-        Log("  POD forward cancelled at the recipient check")
-        return
+    ld := ParseLoad(LoadText())
+    why := FwdLooksOff(ld, toList)
+    if (why = "") {
+        Log("  podfwd: auto, recipients ok")
+        try TrayTip("POD forward ready for " toList.Length " customer contact" (toList.Length = 1 ? "" : "s") " - check To, press Send", "Haulkey", "Iconi Mute")
+    } else {
+        info := why "`n`n"
+        for addr in toList
+            info .= (A_Index > 1 ? "`n" : "") addr
+        if (Popup("Forward the POD to:", info, "", true) != "ok") {
+            Log("  POD forward cancelled at the recipient check")
+            return
+        }
     }
     BackToFront()
     Sleep(300)
@@ -300,6 +344,22 @@ PodForward() {
     TypeText("forward")
     Stat("pod")
     TruckDone("Forward ready - check To, press send")
+}
+
+; "" when the POD forward recipients look fine (the box is skipped), else a
+; short reason. One contact (no Primary Contact) is fine; the list comes only
+; from the load's customer contacts and is already de-duplicated.
+FwdLooksOff(info, list) {
+    if (list.Length = 0)
+        return "No customer address found."
+    if (info.load = "")
+        return "Couldn't read the load number."
+    if (list.Length > 3)
+        return "More than 3 recipients."
+    for addr in list
+        if !RegExMatch(addr, "i)^[A-Z0-9._%+\-]+@[A-Z0-9\-]+(\.[A-Z0-9\-]+)*\.[A-Z]{2,}$")
+            return "Odd-looking address: " addr
+    return ""
 }
 
 ; Opens Front's Send & snooze menu. Press 1-4 for a quick pick, or choose
@@ -820,6 +880,114 @@ Detention() {
     TruckDone("Detention request ready - press send")
 }
 
+
+; Lumper request (picker only): asks for the amount and how to pay, then drafts a
+; new email to the lumper address from Menu > Settings. Draft only: you press Send.
+LumperRequest() {
+    info := ParseLoad(LoadText())
+    ans := LumperCard()
+    if !IsObject(ans)
+        return
+    BackToFront()
+    subject := BuildSubject(info, "LUMPER REQUEST" . (info.load != "" ? " - Load #" info.load : ""))
+    TruckStart("Lumper request...", 6)
+    OpenDraft([CFG["lumpermail"]], "", subject, "", false)   ; no greeting line from OpenDraft: the body has its own
+    TruckStep("Typing lumper request...")
+    SendText("Hello team,")
+    Send("{Enter}{Enter}")
+    SendText("There is a lumper at the receiver.")
+    Send("{Enter}")
+    SendText("Please send $" Format("{:.2f}", ans.amount) " via " ans.pay ".")
+    Stat("lumper")
+    TruckDone("Lumper request ready - press send")
+}
+
+; Small pop-up: amount + pay method (+ the lumper email when it isn't saved yet).
+; Returns {amount, pay} (settings already saved) or "" when cancelled.
+LumperCard() {
+    res := {ok: false, amount: 0, pay: CFG["lumperpay"]}
+    if !(res.pay = "EFS" || res.pay = "Comcheck" || res.pay = "Relay")
+        res.pay := "EFS"
+    needMail := (Trim(CFG["lumpermail"]) = "")
+    W := 380, X := 26, TW := W - 2 * X
+    g := Gui("+AlwaysOnTop -Caption +ToolWindow")
+    g.BackColor := UI_BG
+    g.MarginX := 0, g.MarginY := 0
+    g.AddText("x0 y0 w" W " h5 Background" UI_ACCENT)
+    g.SetFont("s9 w700 c" UI_ACCENT, "Segoe UI")
+    g.AddText("x" X " y20 w" TW, "LUMPER REQUEST")
+    g.SetFont("s9 w700 c" UI_DIM, "Segoe UI")
+    g.AddText("x" X " y48 w" TW, "AMOUNT")
+    g.SetFont("s16 w700 c" UI_DIM, "Segoe UI")
+    g.AddText("x" X " y66 w22 h34 +0x200", "$")
+    g.SetFont("s16 w400 c" UI_TEXT, "Segoe UI")
+    amt := g.AddEdit("x" (X + 24) " y66 w" (TW - 24) " r1 -E0x200 Background" UI_PANEL)
+    g.SetFont("s9 w700 c" UI_DIM, "Segoe UI")
+    g.AddText("x" X " y116 w" TW, "PAY VIA")
+    g.SetFont("s10 w600", "Segoe UI")
+    bw := (TW - 16) // 3
+    btns := []
+    for i, opt in ["EFS", "Comcheck", "Relay"] {
+        b := g.AddText("x" (X + (i - 1) * (bw + 8)) " y134 w" bw " h34 Center +0x200", opt)
+        b.OnEvent("Click", PayFn(opt))
+        btns.Push({ctl: b, value: opt})
+    }
+    y := 184
+    mail := ""
+    if needMail {
+        g.SetFont("s9 w700 c" UI_DIM, "Segoe UI")
+        g.AddText("x" X " y" y " w" TW, "LUMPER EMAIL  (saved in Settings)")
+        g.SetFont("s11 w400 c" UI_TEXT, "Segoe UI")
+        mail := g.AddEdit("x" X " y" (y + 18) " w" TW " r1 -E0x200 Background" UI_PANEL)
+        y += 62
+    }
+    g.SetFont("s10 w600 cFFFFFF", "Segoe UI")
+    bw2 := (TW - 12) // 2
+    g.AddText("x" X " y" y " w" bw2 " h38 Center +0x200 Background" UI_ACCENT, "OK   (Enter)").OnEvent("Click", Enter)
+    g.SetFont("s10 w600 c" UI_DIM, "Segoe UI")
+    g.AddText("x" (X + bw2 + 12) " y" y " w" bw2 " h38 Center +0x200 Background" UI_PANEL, "Cancel   (Esc)").OnEvent("Click", Close)
+    g.AddButton("x-200 y-200 w10 h10 Default").OnEvent("Click", Enter)
+    g.OnEvent("Escape", Close)
+    g.OnEvent("Close", Close)
+    H := y + 62
+    Paint()
+    Rounded(g.Hwnd)
+    FrontScreen(&l, &t, &r, &b)
+    sw := Round(W * A_ScreenDPI / 96), sh := Round(H * A_ScreenDPI / 96)
+    g.Show("x" (l + (r - l - sw) // 2) " y" (t + (b - t - sh) // 2) " w" W " h" H)
+    GlassPopup(g)                                        ; glass theme: see-through like the menu
+    amt.Focus()
+    ModalWait(g.Hwnd)
+    return res.ok ? res : ""
+
+    PayFn(opt) => (*) => (res.pay := opt, Paint())
+    Paint() {
+        for b in btns
+            ColSet(b.ctl, b.value = res.pay ? UI_ACCENT : UI_PANEL, b.value = res.pay ? "FFFFFF" : UI_DIM)
+    }
+    Amount() {
+        v := RegExReplace(amt.Value, "[\s$]")
+        if (InStr(v, ",") && !InStr(v, ".") && RegExMatch(v, ",\d{1,2}$"))   ; "62,50" = 62.50
+            v := StrReplace(v, ",", ".")
+        v := StrReplace(v, ",")                             ; "1,250.00" = 1250.00
+        return (IsNumber(v) && v > 0) ? Round(Number(v), 2) : 0
+    }
+    Enter(*) {
+        if !Amount()
+            return amt.Focus()
+        if (needMail && !RegExMatch(Trim(mail.Value), "^\S+@\S+\.\S+$"))
+            return mail.Focus()
+        res.amount := Amount()
+        SaveSetting("lumperpay", res.pay)
+        if needMail
+            SaveSetting("lumpermail", Trim(mail.Value))
+        res.ok := true
+        g.Destroy()
+    }
+    Close(*) {
+        g.Destroy()
+    }
+}
 
 ; Layover request to the customer (Ordered By + Primary Contact).
 ; A small window asks for the days and the rate per day.
@@ -2324,8 +2492,8 @@ SnoozeHide() {
 ; [keys, what it does, needs the load summary copied?]  "" keys = section title
 HELP_ROWS := [
     ["", "QUICK REPLIES"],
-    ["@reply", "Received, thank you for hauling", false],
-    ["@replyupd", "Received, thank you for the update", false],
+    ["@reply", "Received, thank you (smart: hauling or update)", false],
+    ["@replyupd", "Received, thank you for the update (manual)", false],
     ["@confirm", "Thank you for confirming / call card", false],
     ["@noanswer", "Couldn't reach you", false],
     ["", "CHASING CARRIERS"],
@@ -2360,7 +2528,8 @@ INI_FILE := A_ScriptDir "\front_hotkeys.ini"
 CFG := Map("speed", "Normal", "anim", "On", "snooze", "1.2", "sound", "Off", "startup", "On"
          , "placement", "On", "browser", "Edge", "popups", "On", "autostart", "Off", "theme", "Dark", "accent", "Green", "workmode", "Off", "wall", "Off", "wallfile", ""
          , "typedwhere", "Front", "recap", "Daily"       ; recap: Daily (daily + weekly cards) / Weekly / Off
-         , "frost", "Off", "clarity", "Smoky")
+         , "frost", "Off", "clarity", "Smoky"
+         , "lumpermail", "", "lumperpay", "EFS")          ; lumper request: where it goes (your ini only) + last "Pay via"
 SPEEDS := Map("Slow", [0.4, 2.5], "Normal", [0.25, 1.5], "Fast", [0.15, 1.0])   ; [short, load] seconds
 
 LoadSettings() {
@@ -2437,10 +2606,14 @@ MNU := {gui: "", bd: "", top: "", hov: Map(), fades: Map(), colNow: Map(), tabPo
 TILE_DEFAULT := "tpl_calls,tpl_pods,tpl_det,tpl_saved,tpl_week,tpl_month,tpl_saved7,tpl_det30"
 TILE_TEMPLATES := [{code: "A", name: "A · Numbers + 2 big lines", tiles: "tpl_calls,tpl_pods,tpl_det,tpl_saved,tpl_week,tpl_month,tpl_saved7,tpl_det30"}
     , {code: "B", name: "B · One hero chart", tiles: "tpl_calls,tpl_pods,tpl_det,tpl_saved,tpl_hero,tpl_sv30,tpl_pc30"}
-    , {code: "C", name: "C · Numbers + lines + hours", tiles: "tpl_calls,tpl_pods,tpl_det,tpl_saved,tpl_week,tpl_month,hours,tpl_saved7"}]
+    , {code: "C", name: "C · Numbers + lines + hours", tiles: "tpl_calls,tpl_pods,tpl_det,tpl_saved,tpl_week,tpl_month,hours,tpl_saved7"}
+    , {code: "D", name: "D · My day (pace, reach, mix)", tiles: "tpl_pace,tpl_reach,tpl_mix"}
+    , {code: "E", name: "E · My week (trend, hours, types)", tiles: "tpl_wow,hours,tpl_stack"}
+    , {code: "F", name: "F · Money & time", tiles: "tpl_cumdet,tpl_latedet,tpl_savedtot"}]
 TILE_ORDER := ["calls", "pods", "replies", "detention", "saved", "bestday", "bigdet", "pallets", "sincelast", "streak", "achv"
              , "month", "week", "hours", "types", "nextach", "lineweek", "linemonth", "wkbytype"
-             , "tpl_calls", "tpl_pods", "tpl_det", "tpl_saved", "tpl_week", "tpl_month", "tpl_saved7", "tpl_det30", "tpl_hero", "tpl_sv30", "tpl_pc30"]
+             , "tpl_calls", "tpl_pods", "tpl_det", "tpl_saved", "tpl_week", "tpl_month", "tpl_saved7", "tpl_det30", "tpl_hero", "tpl_sv30", "tpl_pc30"
+             , "tpl_pace", "tpl_reach", "tpl_mix", "tpl_wow", "tpl_stack", "tpl_cumdet", "tpl_latedet", "tpl_savedtot"]
 TILE_DEFS := Map("calls", {name: "Calls today", wide: false, draw: (g, l, x, y, w, h, c) => TileCount(g, l, x, y, w, h, c, Max(PeriodGet("today", "confirm"), 0), "call", false)}
     , "pods", {name: "PODs forwarded", wide: false, draw: (g, l, x, y, w, h, c) => TileCount(g, l, x, y, w, h, c, PeriodGet("today", "pod"), "pod", false)}
     , "replies", {name: "Replies", wide: false, draw: (g, l, x, y, w, h, c) => TileCount(g, l, x, y, w, h, c, IniNum(c.daily, FormatTime(, "yyyyMMdd") "_reply"), "reply", false)}
@@ -2470,7 +2643,15 @@ TILE_DEFS := Map("calls", {name: "Calls today", wide: false, draw: (g, l, x, y, 
     , "tpl_det30", TplDef("tpl_det30", "Detention $ · 30 days", "w")
     , "tpl_hero", TplDef("tpl_hero", "Everything · this week", "x")
     , "tpl_sv30", TplDef("tpl_sv30", "Saved + $ · 30 days", "w")
-    , "tpl_pc30", TplDef("tpl_pc30", "PODs + calls · 30 days", "w"))
+    , "tpl_pc30", TplDef("tpl_pc30", "PODs + calls · 30 days", "w")
+    , "tpl_pace", TplDef("tpl_pace", "Pace (all actions) vs a usual day", "l")
+    , "tpl_reach", TplDef("tpl_reach", "Reach rate today", "w")
+    , "tpl_mix", TplDef("tpl_mix", "Work mix today", "w")
+    , "tpl_wow", TplDef("tpl_wow", "This week vs last week", "l")
+    , "tpl_stack", TplDef("tpl_stack", "Last 7 days by type", "w")
+    , "tpl_cumdet", TplDef("tpl_cumdet", "Detention $ this month", "l")
+    , "tpl_latedet", TplDef("tpl_latedet", "Late drivers vs detention · 30 days", "w")
+    , "tpl_savedtot", TplDef("tpl_savedtot", "Time saved · 30 days", "w"))
 TplDef(id, name, size) {
     return {name: name, wide: (size = "w"), size: size, draw: (g, l, x, y, w, h, c) => TileChartDraw(g, l, x, y, w, h, c, id)}
 }
@@ -2493,6 +2674,14 @@ TplPreset("tpl_det30", "line", "c:money", "30", ["gold"])
 TplPreset("tpl_hero", "multi", "c:pod,c:call,c:rep,c:req,c:snz,c:typ,c:s,c:money", "7", ["good", "accent", "4FA3FF", "B07CFF", "FF7EB6", "F2F2F2", "2EC4B6", "gold"])
 TplPreset("tpl_sv30", "multi", "c:s,c:money", "30", ["good", "gold"])
 TplPreset("tpl_pc30", "multi", "c:pod,c:call", "30", ["good", "accent"])
+TplPreset("tpl_pace", "pace", "c:all", "1", ["accent"])
+TplPreset("tpl_reach", "reach", "x:reach", "7", ["good"])
+TplPreset("tpl_mix", "pie", "c:call,c:pod,x:otherrep,c:req,c:snz,c:typ", "1", ["accent", "good", "4FA3FF", "B07CFF", "FF7EB6", "F2F2F2"])
+TplPreset("tpl_wow", "wow", "c:all", "7", ["accent"])
+TplPreset("tpl_stack", "stack", "c:rep,c:pod,c:req,c:snz,c:typ", "7", ["4FA3FF", "good", "B07CFF", "FF7EB6", "F2F2F2"])
+TplPreset("tpl_cumdet", "area", "cum:c:money", "m", ["gold"])
+TplPreset("tpl_latedet", "bar", "k:late,k:detention", "30", ["FF5A5F", "gold"])
+TplPreset("tpl_savedtot", "total", "c:s", "30", ["good"])
 TplPreset(id, typ, mets, rng, cols) {
     TILE_PRESETS["type_" id] := typ, TILE_PRESETS["metrics_" id] := mets, TILE_PRESETS["range_" id] := rng
     for i, m in StrSplit(mets, ",")
@@ -2504,12 +2693,16 @@ TILE_SIZES := Map("s", {name: "Small", sw: 1, sh: 1}, "w", {name: "Wide", sw: 2,
     , "t", {name: "Tall", sw: 1, sh: 2}, "l", {name: "Large", sw: 2, sh: 2}, "x", {name: "Full width", sw: 4, sh: 2})
 ; Per-tile chart choices (menu lists: [saved code, label]). Must stay up here in the auto-execute part.
 TILE_CHART_TYPES := [["num", "Number"], ["line", "Line"], ["multi", "Multi-line"], ["col", "Column"]
-    , ["bar", "Horizontal bars"], ["pie", "Pie / Donut"], ["area", "Area"], ["heat", "Heatmap"]]
+    , ["bar", "Horizontal bars"], ["pie", "Pie / Donut"], ["area", "Area"], ["heat", "Heatmap"]
+    , ["stack", "Stacked columns"], ["total", "Total + area"], ["pace", "Pace vs a usual day"], ["wow", "This week vs last week"], ["reach", "Reach rate"]]
 TILE_CATS := [["all", "Actions"], ["pod", "PODs"], ["rep", "Replies"], ["req", "Requests"], ["snz", "Snoozes"], ["call", "Calls"]
     , ["typ", "Typing"], ["s", "Time saved"], ["money", "Detention ($)"]]
-TILE_RANGES := [["1", "Today"], ["7", "7 days"], ["30", "30 days"], ["all", "All (35 days)"]]
+TILE_RANGES := [["1", "Today"], ["7", "7 days"], ["30", "30 days"], ["m", "This month"], ["all", "All (35 days)"]]
 TILE_COLORS := [["Accent", "accent"], ["Blue", "4FA3FF"], ["Green", "4CD964"], ["Red", "FF5A5F"], ["Yellow", "FFD60A"]
     , ["Purple", "B07CFF"], ["Teal", "2EC4B6"], ["Pink", "FF7EB6"], ["White", "F2F2F2"]]
+
+; State of the themed pop-up menu (HkMenu): lv = open levels (0 = none), down = mouse button state at the last tick.
+HKM := {lv: [], down: false, mx: -1, my: -1, keys: false}
 
 ToggleMenu() {
     if IsObject(MNU.gui)
@@ -2625,6 +2818,8 @@ TabLineTick() {
 ; Mouse wheel over the menu: scroll the part below the header.
 MenuWheelOK() {
     try {
+        if HkOpen()                                    ; a pop-up menu is open: the wheel scrolls it instead
+            return false
         if !IsObject(MNU.gui) || !MNU.HasProp("cg")
             return false
         MouseGetPos(, , &win)
@@ -2702,6 +2897,7 @@ HideMenu() {
     MNU.palCtl := ""
     SetTimer(MenuClockTick, 0)
     SetTimer(MenuHoverTick, 0)
+    HkClose()                                         ; a pop-up menu goes before the window it belongs to
     ToolTip()
     SetTimer(MenuIntroTick, 0)
     SetTimer(ForkTick, 0)
@@ -2720,6 +2916,7 @@ HideMenu() {
     MNU.secret := false            ; the secret party ends when the menu closes
     MNU.custom := false            ; so does Home's customize mode
     ClosePicker()
+    HkClose()                                         ; any open pop-up menu
     SetTimer(BackdropSync, 0)
     try if IsObject(MNU.bd)
         MNU.bd.Destroy()
@@ -3203,25 +3400,461 @@ PalTick() {
         SetTimer(PalTick, 0)
 }
 
+; ---- themed pop-up menu (HkMenu) ----
+; Replaces the native Menu() on the dashboard. NOT blocking: timers keep running; the chosen callback runs
+; ~10 ms after the menu has closed. Each level is one small window holding ONE picture (GDI+, redrawn on
+; hover); a 30 ms timer (HkTick) handles hover, clicks, clicking outside and the app losing focus.
+; items = [{t: "label", fn: callback, chk: true, dis: true, sep: true, sub: [items...], ico: "line" or "sw:RRGGBB"}]
+; x, y = screen pixels (default: the mouse). Keys: Up/Down/Left/Right/Enter/Esc, wheel scrolls a long list.
+HkOpen(*) => HKM.lv.Length > 0
+
+HkMenu(items, x := "", y := "") {
+    HkClose()
+    if !items.Length
+        return
+    if (x = "" || y = "") {
+        x := CursorX(), y := CursorY()                 ; screen pixels (MouseGetPos is window-relative here)
+    }
+    HkKeysOn()
+    HKM.down := GetKeyState("LButton", "P") || GetKeyState("RButton", "P")   ; the click that opened us doesn't count
+    HKM.mx := CursorX(), HKM.my := CursorY()
+    HkLevel(items, x, y, "")
+    SetTimer(HkTick, 30)
+}
+
+HkKeysOn() {
+    if HKM.keys
+        return
+    HKM.keys := true
+    HotIf(HkOpen)                                      ; only while a pop-up menu is open
+    for key in ["Esc", "Up", "Down", "Left", "Right", "Enter", "NumpadEnter"]
+        try Hotkey(key, HkKey.Bind(key), "On")
+    for key in ["WheelUp", "WheelDown"]
+        try Hotkey(key, HkWheel.Bind(key), "On")
+    HotIf()
+}
+
+; Builds, measures and shows one level at x, y (flipX = the parent's left edge, used if it doesn't fit on the right).
+HkLevel(items, x, y, flipX) {
+    norm := []
+    for it in items {
+        o := {t: "", fn: "", chk: false, dis: false, sep: false, sub: "", ico: ""}
+        for p in ["t", "fn", "chk", "dis", "sep", "sub", "ico"]
+            if it.HasProp(p)
+                o.%p% := it.%p%
+        o.t := StrReplace(o.t, "&&", "&")              ; (the old Menu() labels used && for a literal &)
+        norm.Push(o)
+    }
+    k := A_ScreenDPI / 96
+    hasIco := false, maxLen := 0
+    for it in norm {
+        if it.ico != ""
+            hasIco := true
+        if !it.sep
+            maxLen := Max(maxLen, StrLen(it.t))
+    }
+    w := Max(150, Round(maxLen * 7.1) + (hasIco ? 24 : 0) + 58)
+    rows := [], yy := 5
+    for it in norm {
+        h := it.sep ? 9 : 26
+        rows.Push({y: yy, h: h}), yy += h
+    }
+    total := yy + 5
+    scr := ScreenAt(x, y)                              ; [left, top, right, bottom] of that screen's work area
+    viewH := Min(total, Floor((scr[4] - scr[2] - 12) / k))
+    g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000" (IsObject(MNU.gui) ? " +Owner" MNU.gui.Hwnd : ""))   ; no-activate: clicks don't take focus
+    g.BackColor := UI_PANEL
+    g.MarginX := 0
+    g.MarginY := 0
+    L := {g: g, pic: "", items: norm, rows: rows, w: w, viewH: viewH, total: total, k: k, x: 0, y: 0, pw: 0, ph: 0
+        , sel: 0, open: 0, sy: 0, hbm: 0, pendRow: 0, pendT: 0, hasIco: hasIco}
+    L.pic := g.AddText("x0 y0 w" w " h" viewH " +0xE")     ; SS_BITMAP: an empty picture box; the image is set only via HkSetImg
+    HkSetImg(L, HkRender(L))
+    Rounded(g.Hwnd)
+    g.Show("Hide w" w " h" viewH)
+    g.GetPos(, , &pw, &ph)
+    px := x, py := y
+    if (px + pw > scr[3])                              ; no room on the right: open to the left of the parent (or push in)
+        px := (flipX != "") ? flipX - pw + Round(4 * k) : scr[3] - pw
+    if (px < scr[1])
+        px := scr[1]
+    if (py + ph > scr[4])
+        py := scr[4] - ph
+    if (py < scr[2])
+        py := scr[2]
+    L.x := px, L.y := py, L.pw := pw, L.ph := ph
+    g.Show("NA x" px " y" py)
+    HKM.lv.Push(L)
+    return L
+}
+
+; Draws a level: panel, border, rows (hover highlight, tick, icon, label, submenu arrow). Returns an HBITMAP.
+HkRender(L) {
+    bg := UI_PANEL, dimC := UI_DIM, txtC := UI_TEXT, w := L.w, h := L.viewH
+    cv := GdipCanvas(w, h, bg), gfx := cv.gfx
+    tx := {gfx: gfx, ff: 0, sf: []}, err := ""
+    argb := (hex, a := 255) => (a << 24) | Integer("0x" hex)
+    try {
+        DllCall("gdiplus\GdipScaleWorldTransform", "Ptr", gfx, "Float", cv.k, "Float", cv.k, "Int", 0)
+        DllCall("gdiplus\GdipSetTextRenderingHint", "Ptr", gfx, "Int", 4)
+        ff := 0
+        DllCall("gdiplus\GdipCreateFontFamilyFromName", "WStr", "Segoe UI", "Ptr", 0, "Ptr*", &ff)
+        tx.ff := ff
+        Loop 3 {
+            sf := 0
+            DllCall("gdiplus\GdipCreateStringFormat", "Int", 0x1000, "Int", 0, "Ptr*", &sf)
+            DllCall("gdiplus\GdipSetStringFormatAlign", "Ptr", sf, "Int", A_Index - 1)
+            DllCall("gdiplus\GdipSetStringFormatLineAlign", "Ptr", sf, "Int", 1)
+            DllCall("gdiplus\GdipSetStringFormatTrimming", "Ptr", sf, "Int", 3)
+            tx.sf.Push(sf)
+        }
+        edge := Mix(dimC, bg, 0.45)                    ; 1 px border
+        for ln in [[0, 0.5, w, 0.5], [0, h - 0.5, w, h - 0.5], [0.5, 0, 0.5, h], [w - 0.5, 0, w - 0.5, h]]
+            GdipSeg(gfx, argb(edge), 1, ln[1], ln[2], ln[3], ln[4])
+        hot := Mix(UI_ACCENT, bg, 0.26)
+        txtX := L.hasIco ? 50 : 30
+        for i, it in L.items {
+            ry := L.rows[i].y - L.sy, rh := L.rows[i].h
+            if (ry + rh < 0 || ry > h)
+                continue
+            if it.sep {
+                GdipSeg(gfx, argb(dimC, 70), 1, 12, ry + rh / 2, w - 12, ry + rh / 2)
+                continue
+            }
+            if ((i = L.sel || i = L.open) && !it.dis)
+                HkRRect(gfx, argb(hot), 4, ry + 1, w - 8, rh - 2, 6)
+            col := it.dis ? Mix(dimC, bg, 0.6) : txtC
+            if it.chk {                                ; tick
+                GdipSeg(gfx, argb(UI_ACCENT), 2, 9, ry + rh / 2, 12.5, ry + rh / 2 + 3.5)
+                GdipSeg(gfx, argb(UI_ACCENT), 2, 12.5, ry + rh / 2 + 3.5, 19, ry + rh / 2 - 4)
+            }
+            if (it.ico != "")
+                HkIcon(tx, it.ico, 28, ry + (rh - 16) / 2, it.dis ? dimC : txtC, dimC, bg, hot)
+            GdipTxt(tx, it.t, txtX, ry, w - txtX - 22, rh, col, 12.5, false, 0)
+            if IsObject(it.sub) {                      ; submenu arrow
+                GdipSeg(gfx, argb(col), 1.6, w - 17, ry + rh / 2 - 4, w - 12.5, ry + rh / 2)
+                GdipSeg(gfx, argb(col), 1.6, w - 12.5, ry + rh / 2, w - 17, ry + rh / 2 + 4)
+            }
+        }
+    } catch as e
+        err := e
+    for sf in tx.sf
+        DllCall("gdiplus\GdipDeleteStringFormat", "Ptr", sf)
+    if tx.ff
+        DllCall("gdiplus\GdipDeleteFontFamily", "Ptr", tx.ff)
+    if err {
+        DllCall("gdiplus\GdipDeleteGraphics", "Ptr", cv.gfx)
+        DllCall("gdiplus\GdipDisposeImage", "Ptr", cv.bmp)
+        throw err
+    }
+    return GdipFinish(cv, bg)
+}
+
+HkRRect(gfx, argb, x, y, w, h, r) {
+    path := 0, br := 0, d := 2 * r
+    DllCall("gdiplus\GdipCreatePath", "Int", 0, "Ptr*", &path)
+    DllCall("gdiplus\GdipAddPathArc", "Ptr", path, "Float", x, "Float", y, "Float", d, "Float", d, "Float", 180, "Float", 90)
+    DllCall("gdiplus\GdipAddPathArc", "Ptr", path, "Float", x + w - d, "Float", y, "Float", d, "Float", d, "Float", 270, "Float", 90)
+    DllCall("gdiplus\GdipAddPathArc", "Ptr", path, "Float", x + w - d, "Float", y + h - d, "Float", d, "Float", d, "Float", 0, "Float", 90)
+    DllCall("gdiplus\GdipAddPathArc", "Ptr", path, "Float", x, "Float", y + h - d, "Float", d, "Float", d, "Float", 90, "Float", 90)
+    DllCall("gdiplus\GdipClosePathFigure", "Ptr", path)
+    DllCall("gdiplus\GdipCreateSolidFill", "UInt", argb, "Ptr*", &br)
+    DllCall("gdiplus\GdipFillPath", "Ptr", gfx, "Ptr", br, "Ptr", path)
+    DllCall("gdiplus\GdipDeleteBrush", "Ptr", br)
+    DllCall("gdiplus\GdipDeletePath", "Ptr", path)
+}
+
+; Polyline of [x, y] points (offset by ox, oy).
+HkPoly(gfx, argb, pw, pts, ox, oy) {
+    Loop pts.Length - 1
+        GdipSeg(gfx, argb, pw, ox + pts[A_Index][1], oy + pts[A_Index][2], ox + pts[A_Index + 1][1], oy + pts[A_Index + 1][2])
+}
+
+; A 16 x 16 icon at x, y: a tiny preview of a chart type ("line", "col", ...) or a colour swatch ("sw:RRGGBB").
+HkIcon(tx, key, x, y, col, dimC, bg, hot) {
+    gfx := tx.gfx, c := 0xFF000000 | Integer("0x" col), d := (0x99 << 24) | Integer("0x" dimC)
+    if (SubStr(key, 1, 3) = "sw:") {
+        HkRRect(gfx, 0xFF000000 | Integer("0x" SubStr(key, 4)), x + 1, y + 1, 14, 14, 4)
+        return
+    }
+    switch key {
+    case "num":
+        GdipTxt(tx, "12", x - 3, y, 22, 16, col, 12, true, 1)
+    case "line":
+        HkPoly(gfx, c, 1.8, [[0, 12], [5, 6], [9, 9], [15, 2]], x, y)
+    case "multi":
+        HkPoly(gfx, d, 1.8, [[0, 5], [5, 11], [10, 4], [15, 9]], x, y)
+        HkPoly(gfx, c, 1.8, [[0, 13], [5, 6], [9, 9], [15, 2]], x, y)
+    case "col":
+        for i, hh in [7, 11, 5, 14]
+            GdipShape(gfx, c, x + (i - 1) * 4, y + 15 - hh, 3, hh)
+    case "bar":
+        for i, ww in [14, 9, 12]
+            GdipShape(gfx, c, x, y + 1 + (i - 1) * 5, ww, 3)
+    case "pie":
+        GdipShape(gfx, d, x, y, 15, 15, "e")
+        pb := 0
+        DllCall("gdiplus\GdipCreateSolidFill", "UInt", c, "Ptr*", &pb)
+        DllCall("gdiplus\GdipFillPie", "Ptr", gfx, "Ptr", pb, "Float", x, "Float", y, "Float", 15, "Float", 15, "Float", -90, "Float", 250)
+        DllCall("gdiplus\GdipDeleteBrush", "Ptr", pb)
+        GdipShape(gfx, 0xFF000000 | Integer("0x" bg), x + 4.5, y + 4.5, 6, 6, "e")
+    case "area":
+        pts := Buffer(8 * 6), br := 0
+        for i, pt in [[0, 12], [5, 6], [9, 9], [15, 2], [15, 15], [0, 15]]
+            NumPut("Float", x + pt[1], "Float", y + pt[2], pts, (i - 1) * 8)
+        DllCall("gdiplus\GdipCreateSolidFill", "UInt", (0x70 << 24) | Integer("0x" col), "Ptr*", &br)
+        DllCall("gdiplus\GdipFillPolygon2", "Ptr", gfx, "Ptr", br, "Ptr", pts, "Int", 6)
+        DllCall("gdiplus\GdipDeleteBrush", "Ptr", br)
+        HkPoly(gfx, c, 1.8, [[0, 12], [5, 6], [9, 9], [15, 2]], x, y)
+    case "heat":
+        for r in [0, 1, 2]
+            for q in [0, 1, 2]
+                GdipShape(gfx, ((40 + Mod(r * 3 + q * 5, 7) * 30) << 24) | Integer("0x" col), x + q * 5.3, y + r * 5.3, 4.6, 4.6)
+    case "stack":
+        for i, p2 in [[5, 4], [8, 5], [4, 3], [9, 6]] {
+            GdipShape(gfx, c, x + (i - 1) * 4, y + 15 - p2[1], 3, p2[1])
+            GdipShape(gfx, d, x + (i - 1) * 4, y + 15 - p2[1] - p2[2], 3, p2[2])
+        }
+    case "total":
+        GdipTxt(tx, "Σ", x - 3, y - 1, 22, 17, col, 14, true, 1)
+    case "pace":
+        HkPoly(gfx, d, 1.6, [[0, 12], [5, 9], [10, 6], [15, 3]], x, y)
+        HkPoly(gfx, c, 1.8, [[0, 14], [4, 10], [8, 9], [12, 4]], x, y)
+    case "wow":
+        HkPoly(gfx, d, 1.6, [[0, 4], [4, 9], [8, 6], [12, 11], [15, 8]], x, y)
+        HkPoly(gfx, c, 1.8, [[0, 11], [4, 5], [8, 8], [12, 3]], x, y)
+    case "reach":
+        GdipTxt(tx, "%", x - 3, y, 22, 16, col, 13, true, 1)
+    }
+}
+
+; ~30 ms: close on a click outside / another app in front; hover highlight; delayed submenu open / close.
+HkTick() {
+    if !HkOpen() {
+        SetTimer(HkTick, 0)
+        return
+    }
+    try {
+        a := WinExist("A")
+        if (a && WinGetPID("ahk_id " a) != ProcessExist())     ; another program got the focus
+            return HkClose()
+        mx := CursorX(), my := CursorY()
+        down := GetKeyState("LButton", "P") || GetKeyState("RButton", "P")
+        pressed := down && !HKM.down
+        HKM.down := down
+        moved := (mx != HKM.mx || my != HKM.my)
+        HKM.mx := mx, HKM.my := my
+        li := HkLevelAt(mx, my)
+        if pressed {
+            if !li
+                return HkClose()                       ; click outside: closes every level
+            return HkClickAt(li, my)
+        }
+        if (li && moved) {
+            L := HKM.lv[li], ri := HkRowAt(L, my)
+            Loop li - 1 {                              ; the mouse reached this level: parents stop waiting, keep their open row lit
+                P := HKM.lv[A_Index], P.pendRow := 0
+                if (P.open && P.sel != P.open)
+                    P.sel := P.open, HkRedraw(P)
+            }
+            if (ri && !L.items[ri].sep && ri != L.sel) {
+                L.sel := ri, L.pendRow := ri, L.pendT := A_TickCount
+                HkRedraw(L)
+            }
+        }
+        for i, L in HKM.lv {
+            if (L.pendRow && A_TickCount - L.pendT >= 220 && L.sel = L.pendRow) {
+                row := L.pendRow, L.pendRow := 0
+                if (L.open != row && i < HKM.lv.Length)
+                    HkCloseAbove(i)
+                if (L.open != row && IsObject(L.items[row].sub) && !L.items[row].dis)
+                    HkOpenSub(i, row)
+                break                                  ; (the level list may have changed)
+            }
+        }
+    }
+}
+
+HkLevelAt(mx, my) {
+    i := HKM.lv.Length
+    while (i >= 1) {
+        L := HKM.lv[i]
+        if (mx >= L.x && mx < L.x + L.pw && my >= L.y && my < L.y + L.ph)
+            return i
+        i--
+    }
+    return 0
+}
+
+HkRowAt(L, my) {
+    ly := (my - L.y) / L.k + L.sy
+    for i, r in L.rows
+        if (ly >= r.y && ly < r.y + r.h)
+            return i
+    return 0
+}
+
+HkClickAt(li, my) {
+    L := HKM.lv[li], ri := HkRowAt(L, my)
+    if (!ri || L.items[ri].sep || L.items[ri].dis)
+        return
+    it := L.items[ri]
+    if IsObject(it.sub) {
+        HkCloseAbove(li)
+        L.sel := ri
+        HkOpenSub(li, ri)
+        return
+    }
+    HkPick(it)
+}
+
+; Opens the submenu of row `row` in level i, to the right of it.
+HkOpenSub(i, row) {
+    L := HKM.lv[i], it := L.items[row]
+    if !(IsObject(it.sub) && it.sub.Length)
+        return
+    HkCloseAbove(i)
+    L.open := row
+    HkRedraw(L)
+    HkLevel(it.sub, L.x + L.pw - Round(4 * L.k), L.y + Round((L.rows[row].y - L.sy - 5) * L.k), L.x)
+}
+
+; Closes every level deeper than i.
+HkCloseAbove(i) {
+    while (HKM.lv.Length > i)
+        HkDrop(HKM.lv.Pop())
+    if (i >= 1 && i <= HKM.lv.Length && HKM.lv[i].open) {
+        HKM.lv[i].open := 0
+        HkRedraw(HKM.lv[i])
+    }
+}
+
+; The only way an image gets into a level: STM_SETIMAGE. We always free the handle it returns; if the control
+; made its own copy (STM_GETIMAGE differs), ours is freed right away.
+HkSetImg(L, hbm) {
+    old := 0
+    try old := SendMessage(0x172, 0, hbm, L.pic.Hwnd)
+    if (old && old != hbm)
+        DllCall("DeleteObject", "Ptr", old)
+    cur := 0
+    try cur := SendMessage(0x173, 0, 0, L.pic.Hwnd)    ; STM_GETIMAGE
+    if (cur != hbm) {
+        DllCall("DeleteObject", "Ptr", hbm)
+        hbm := 0
+    }
+    L.hbm := hbm
+}
+
+HkDrop(L) {
+    try {
+        old := SendMessage(0x172, 0, 0, L.pic.Hwnd)    ; take the picture out and free it
+        if old
+            DllCall("DeleteObject", "Ptr", old)
+    }
+    L.hbm := 0
+    try L.g.Destroy()
+}
+
+HkClose() {
+    SetTimer(HkTick, 0)
+    while HKM.lv.Length
+        HkDrop(HKM.lv.Pop())
+}
+
+; Runs the item's callback after the menu is gone.
+HkPick(it) {
+    fn := it.fn
+    HkClose()
+    if IsObject(fn)
+        SetTimer(() => fn.Call(), -10)
+}
+
+HkRedraw(L) {
+    try {
+        HkSetImg(L, HkRender(L))
+        L.pic.Redraw()
+    }
+}
+
+; Keyboard: Up / Down move (skipping separators and greyed items), Right / Enter open a submenu or pick, Left goes back, Esc closes.
+HkKey(name, *) {
+    n := HKM.lv.Length
+    if !n
+        return
+    L := HKM.lv[n]
+    if (name = "Esc")
+        return HkClose()
+    if (name = "Up" || name = "Down")
+        return HkMove(L, name = "Down" ? 1 : -1)
+    if (name = "Left") {
+        if (n > 1)
+            HkCloseAbove(n - 1)
+        return
+    }
+    if (!L.sel || L.sel > L.items.Length)
+        return
+    it := L.items[L.sel]
+    if it.dis || it.sep
+        return
+    if IsObject(it.sub) {                              ; Right / Enter on a submenu row: open it and select its first item
+        HkOpenSub(n, L.sel)
+        if (HKM.lv.Length > n)
+            HkMove(HKM.lv[n + 1], 1)
+        return
+    }
+    if (name = "Enter" || name = "NumpadEnter")
+        HkPick(it)
+}
+
+HkMove(L, dir) {
+    cnt := L.items.Length, idx := L.sel
+    Loop cnt {
+        idx += dir
+        if (idx < 1)
+            idx := cnt
+        else if (idx > cnt)
+            idx := 1
+        if (!L.items[idx].sep && !L.items[idx].dis)
+            break
+    }
+    if (L.items[idx].sep || L.items[idx].dis)
+        return
+    L.sel := idx, L.pendRow := 0
+    r := L.rows[idx]
+    if (r.y - L.sy < 0)                                ; keep the row in view on a scrolling list
+        L.sy := Max(0, r.y - 5)
+    else if (r.y + r.h - L.sy > L.viewH)
+        L.sy := Min(L.total - L.viewH, r.y + r.h - L.viewH + 5)
+    HkRedraw(L)
+}
+
+HkWheel(key, *) {
+    li := HkLevelAt(HKM.mx, HKM.my)
+    if !li
+        li := HKM.lv.Length
+    if !li
+        return
+    L := HKM.lv[li]
+    if (L.total <= L.viewH)
+        return
+    L.sy := Max(0, Min(L.total - L.viewH, L.sy + (key = "WheelDown" ? 52 : -52)))
+    HkRedraw(L)
+}
+
 ; ---- dashboard templates ----
 ; [home] holds the live layout (tiles, size_<id>, type_/metrics_/range_/color_ keys). Applying a
 ; template copies the current [home] into [mylayout] first (unless it already is a template).
 TemplatesMenu() {
-    m := Menu(), cur := StrJoin(TilesGet(), ",")
-    for t in TILE_TEMPLATES {
-        m.Add(t.name, TemplateFn(t.code))
-        if (t.tiles = cur)
-            m.Check(t.name)
-    }
-    m.Add()
+    cur := StrJoin(TilesGet(), ","), items := []
+    for t in TILE_TEMPLATES
+        items.Push({t: t.name, fn: TemplateFn(t.code), chk: (t.tiles = cur)})
+    items.Push({sep: true})
     mine := ""
     try mine := IniRead(INI_FILE, "mylayout", "tiles", "")
-    m.Add("My layout  (restore)", (*) => MyLayoutRestore())
-    if (mine = "")
-        m.Disable("My layout  (restore)")
-    m.Add()
-    m.Add("Last week's recap", (*) => SetTimer(() => RecapWeekly(true), -20))
-    m.Show()
+    items.Push({t: "My layout  (restore)", fn: (*) => MyLayoutRestore(), dis: (mine = "")})
+    items.Push({sep: true})
+    items.Push({t: "Last week's recap", fn: (*) => SetTimer(() => RecapWeekly(true), -20)})
+    HkMenu(items)
 }
 
 TemplateFn(code) => (*) => SetTimer(() => TemplateApply(code), -20)
@@ -3373,7 +4006,7 @@ TileMetrics(id) {
     s := TileCfg("metrics", id)
     out := []
     for v in StrSplit(s, ",")
-        if RegExMatch(v, "^[ck]:\S+$")
+        if RegExMatch(v, "^(?:[ck]:|cum:c:|x:)\S+$")       ; c: category, k: hotkey, cum:c: running total, x: special (x:reach)
             out.Push(v)
     return out
 }
@@ -3403,6 +4036,12 @@ TileColorFn(id, metric, hex) => (*) => TileCfgSet("color", TileColorKey(id, metr
 
 ; Friendly name of a metric id ("k:eta" -> "ETA request" from HELP_ROWS, else the raw key).
 TileMetricName(metric) {
+    if (SubStr(metric, 1, 4) = "cum:")
+        return "Running " StrLower(TileMetricName(SubStr(metric, 5)))
+    if (metric = "x:reach")
+        return "Reach rate (%)"
+    if (metric = "x:otherrep")
+        return "Other replies"
     kind := SubStr(metric, 1, 1), key := SubStr(metric, 3)
     if (kind = "c") {
         for p in TILE_CATS
@@ -3439,7 +4078,26 @@ TileDailyMap() {
 TileMetricSeries(metric, range := "7", daily := "") {
     if !IsObject(daily)
         daily := TileDailyMap()
+    if (SubStr(metric, 1, 4) = "cum:") {                 ; running total of another metric over the range
+        out := TileMetricSeries(SubStr(metric, 5), range, daily), rsum := 0
+        for i, v in out
+            rsum += v, out[i] := rsum
+        return out
+    }
+    if (metric = "x:otherrep") {                       ; replies that were not calls: <day>_rep - <day>_call
+        a := TileMetricSeries("c:rep", range, daily), b := TileMetricSeries("c:call", range, daily)
+        for i, v in a
+            a[i] := Max(0, v - b[i])
+        return a
+    }
+    if (range = "m")                                   ; this month so far
+        range := Integer(A_DD)
     n := (range = "all") ? 35 : Max(1, Integer(range)), out := []
+    if (metric = "x:reach") {                          ; answered / (answered + no answer) in %, 0 on days without calls
+        Loop n
+            out.Push(Max(0, ReachDay(daily, FormatTime(DateAdd(A_Now, A_Index - n, "Days"), "yyyyMMdd"))))
+        return out
+    }
     key := (SubStr(metric, 1, 1) = "k" ? "k_" : "") SubStr(metric, 3)
     if (metric = "c:all")                              ; all actions: the bare "<day>" key
         key := ""
@@ -3454,26 +4112,32 @@ TileMetricSeries(metric, range := "7", daily := "") {
     return out
 }
 
+; Reach rate of one day in %: calls answered (k_confirm) / (answered + no answer (k_noanswer)). -1 = no calls that day.
+ReachDay(daily, day) {
+    ok := IniNum(daily, day "_k_confirm"), na := IniNum(daily, day "_k_noanswer")
+    return (ok + na > 0) ? Round(100 * ok / (ok + na)) : -1
+}
+
 ; One tile's menu (right-click or the "•••" button).
 TileMenu(id) {
-    m := Menu(), cur := TileSizeGet(id)
+    m := [], cur := TileSizeGet(id)                    ; (themed pop-up: HkMenu; same entries as the old Menu())
 
-    tm := Menu(), ct := TileType(id)                   ; chart type
-    for p in TILE_CHART_TYPES {
-        tm.Add(p[2], TileCfgFn("type", id, p[1]))
-        if (p[1] = ct)
-            tm.Check(p[2])
-    }
-    m.Add("Chart type", tm)
+    tm := [], ct := TileType(id)                       ; chart type, each with a tiny preview icon
+    for p in TILE_CHART_TYPES
+        tm.Push({t: p[2], fn: TileCfgFn("type", id, p[1]), chk: (p[1] = ct), ico: p[1]})
+    m.Push({t: "Chart type", sub: tm})
 
-    mm := Menu(), chosen := TileMetrics(id), has := Map()   ; metrics (checkable)
+    mm := [], chosen := TileMetrics(id), has := Map()  ; metrics (checkable)
     for v in chosen
         has[v] := true
-    for p in TILE_CATS {
-        mm.Add(p[2], TileMetricFn(id, "c:" p[1]))
-        if has.Has("c:" p[1])
-            mm.Check(p[2])
-    }
+    for p in TILE_CATS
+        mm.Push({t: p[2], fn: TileMetricFn(id, "c:" p[1]), chk: has.Has("c:" p[1])})
+    mm.Push({sep: true})
+    rt := []                                           ; running totals + special metrics
+    for p in TILE_CATS
+        rt.Push({t: p[2], fn: TileMetricFn(id, "cum:c:" p[1]), chk: has.Has("cum:c:" p[1])})
+    mm.Push({t: "Running total of…", sub: rt})
+    mm.Push({t: "Reach rate (%)", fn: TileMetricFn(id, "x:reach"), chk: has.Has("x:reach")})
     keys := DailyKeyList(), seen := Map()              ; keys with data, plus chosen ones whose data was pruned
     for k in keys
         seen["k:" k] := true
@@ -3481,52 +4145,42 @@ TileMenu(id) {
         if (SubStr(v, 1, 2) = "k:" && !seen.Has(v))
             keys.Push(SubStr(v, 3))
     if keys.Length
-        mm.Add()
-    for k in keys {
-        nm := TileMetricLabel("k:" k)
-        mm.Add(nm, TileMetricFn(id, "k:" k))
-        if has.Has("k:" k)
-            mm.Check(nm)
-    }
-    m.Add("Metrics", mm)
+        mm.Push({sep: true})
+    for k in keys
+        mm.Push({t: TileMetricLabel("k:" k), fn: TileMetricFn(id, "k:" k), chk: has.Has("k:" k)})
+    m.Push({t: "Metrics", sub: mm})
 
-    rm := Menu(), cr := TileRange(id)                  ; range
-    for p in TILE_RANGES {
-        rm.Add(p[2], TileCfgFn("range", id, p[1]))
-        if (p[1] = cr)
-            rm.Check(p[2])
-    }
-    m.Add("Range", rm)
+    rm := [], cr := TileRange(id)                      ; range
+    for p in TILE_RANGES
+        rm.Push({t: p[2], fn: TileCfgFn("range", id, p[1]), chk: (p[1] = cr)})
+    m.Push({t: "Range", sub: rm})
 
-    if chosen.Length {                                 ; colour per chosen metric
-        cm := Menu()
+    if chosen.Length {                                 ; colour per chosen metric (with colour swatches)
+        cm := []
         for n, v in chosen {
-            pm := Menu(), curc := TileColor(id, v, n)
+            pm := [], curc := TileColor(id, v, n)
             for p in TILE_COLORS {
-                pm.Add(p[1], TileColorFn(id, v, p[2]))
-                if ((p[2] = "accent" ? UI_ACCENT : p[2]) = curc)
-                    pm.Check(p[1])
+                hex := (p[2] = "accent") ? UI_ACCENT : (p[2] = "good") ? UI_GOOD : (p[2] = "gold") ? UI_GOLD : p[2]
+                pm.Push({t: p[1], fn: TileColorFn(id, v, p[2]), chk: (hex = curc), ico: "sw:" hex})
             }
-            cm.Add(TileMetricLabel(v), pm)
+            cm.Push({t: TileMetricLabel(v), sub: pm})
         }
-        m.Add("Colour", cm)
+        m.Push({t: "Colour", sub: cm})
     }
 
-    sm := Menu()                                       ; size
+    sm := []                                           ; size
     for code in ["s", "w", "t", "l", "x"] {
-        sz := TILE_SIZES[code], nm := sz.name "  (" sz.sw "×" sz.sh ")"
-        sm.Add(nm, TileSizeFn(id, code))
-        if (code = cur)
-            sm.Check(nm)
+        sz := TILE_SIZES[code]
+        sm.Push({t: sz.name "  (" sz.sw "×" sz.sh ")", fn: TileSizeFn(id, code), chk: (code = cur)})
     }
-    m.Add("Size", sm)
-    m.Show()
+    m.Push({t: "Size", sub: sm})
+    HkMenu(m)
 }
 
 ; The tile's name (clickable in customize mode: swap it).
-TileLabel(g, list, x, y, w, c) {
+TileLabel(g, list, x, y, w, c, nm := "") {
     g.SetFont("s9 w400 c" (c.custom ? UI_ACCENT : UI_DIM), "Segoe UI")
-    ctl := g.AddText("x" (x + 10) " y" (y + 8) " w" (c.custom ? w - 96 : w - 52) " h19 +0xC" (c.custom ? " +0x100" : "") " Background" UI_PANEL, c.name)
+    ctl := g.AddText("x" (x + 10) " y" (y + 8) " w" (c.custom ? w - 96 : w - 52) " h19 +0xC" (c.custom ? " +0x100" : "") " Background" UI_PANEL, nm = "" ? c.name : nm)
     if c.custom
         ctl.OnEvent("Click", TilePickFn("swap", c.idx))
     list.Push(ctl)
@@ -4022,6 +4676,16 @@ MenuSettingsTab(g, colR, top, W) {
         }
         y += 10
     }
+    g.SetFont("s9 w700 c" UI_ACCENT, "Segoe UI")
+    MNU.tabSet.Push(g.AddText("x" colR " y" y " w" (R - colR), "LUMPER REQUEST"))
+    y += 24
+    g.SetFont("s10 w400 c" UI_TEXT, "Segoe UI")
+    MNU.tabSet.Push(g.AddText("x" colR " y" (y + 6) " w" Min(200, (R - colR) // 2 - 6) " +0xC", "Lumper email (Relay / Comcheck)"))
+    lmx := colR + Min(200, (R - colR) // 2 - 6) + 6
+    lme := g.AddEdit("x" lmx " y" y " w" (R - lmx) " h28 r1 -E0x200 Background" UI_PANEL, CFG["lumpermail"])
+    lme.OnEvent("Change", (c, *) => SaveSetting("lumpermail", Trim(c.Value)))
+    MNU.tabSet.Push(lme)
+    y += 46
     g.SetFont("s10 w600 c" UI_TEXT, "Segoe UI")
     bw3 := ((R - colR) - 16) // 3
     for i, btn in [["Edit snooze menu…", (*) => SnoozeEditor()], ["Export settings…", (*) => ExportSettings()], ["Import settings…", (*) => ImportSettings()]] {
@@ -4710,7 +5374,7 @@ STATS := Map()
 UNLOCKED := Map()
 STAT_KEYS := ["pod", "reply", "snooze", "foiled", "stolen", "detention", "money", "late", "update", "confirm"
             , "noanswer", "driver", "gm", "ty", "updt", "stop", "total", "dawn", "night", "streak", "beststreak"
-            , "days", "pedal", "daymax", "forklift", "afterhours", "tgif", "saved", "bestday", "bigdet", "custom", "podreq", "layover", "picker", "reader", "gtg", "mt", "trucks", "unloaded", "eta", "pallets", "fill"]
+            , "days", "pedal", "daymax", "forklift", "afterhours", "tgif", "saved", "bestday", "bigdet", "custom", "podreq", "layover", "picker", "reader", "gtg", "mt", "trucks", "unloaded", "eta", "pallets", "fill", "lumper"]
 
 ; {id, name, what you did, stat, count}
 ACH_DEFS := []
@@ -5301,12 +5965,12 @@ RecapDailyTick() {
 
 ; Rough seconds each action saves you compared to doing it by hand.
 SAVE_SECONDS := Map("reply", 20, "pod", 45, "confirm", 30, "noanswer", 30, "update", 30, "driver", 30
-                  , "detention", 180, "podreq", 30, "eta", 30, "layover", 150, "snooze", 10, "gm", 2, "ty", 2, "updt", 3, "gtg", 2, "mt", 1, "custom", 5)
+                  , "detention", 180, "podreq", 30, "eta", 30, "layover", 150, "lumper", 60, "snooze", 10, "gm", 2, "ty", 2, "updt", 3, "gtg", 2, "mt", 1, "custom", 5)
 
 ; Adds saved seconds (today / week / all time) and one action to today's bar.
 ; Kind of action, for the day-by-day graph
 STAT_CAT := Map("reply", "rep", "confirm", "rep", "noanswer", "rep", "pod", "pod"
-              , "update", "req", "driver", "req", "podreq", "req", "eta", "req", "detention", "req", "layover", "req"
+              , "update", "req", "driver", "req", "podreq", "req", "eta", "req", "detention", "req", "layover", "req", "lumper", "req"
               , "snooze", "snz", "gm", "typ", "ty", "typ", "updt", "typ", "gtg", "typ", "mt", "typ", "custom", "typ")
 
 TimeSaved(secs, key := "") {
@@ -5634,6 +6298,10 @@ AreaChart(w, h, vals, bg) => CurveChart(w, h, vals, bg, 2.5, 6, true)
 
 ; Value text of a metric: money as $, time saved as "1 h 20 min", the rest as a thousands number.
 TileFmt(metric, v) {
+    if (SubStr(metric, 1, 4) = "cum:")
+        metric := SubStr(metric, 5)
+    if (metric = "x:reach")
+        return Round(v) "%"
     if (SubStr(metric, 1, 2) = "c:") {
         if (SubStr(metric, 3) = "money")
             return "$" Money(v)
@@ -5645,41 +6313,149 @@ TileFmt(metric, v) {
 
 ; Unit of a metric: "s" seconds (time saved), "$" money, "n" a plain count.
 TileUnit(metric) {
-    k := (SubStr(metric, 1, 2) = "c:") ? SubStr(metric, 3) : ""
+    if (SubStr(metric, 1, 4) = "cum:")
+        metric := SubStr(metric, 5)
+    if (metric = "x:reach")
+        return "%"
+    k :=(SubStr(metric, 1, 2) = "c:") ? SubStr(metric, 3) : ""
     return (k = "s") ? "s" : (k = "money") ? "$" : "n"
 }
 
 ; Draws a tile (name + chart) from its saved chart type / metrics / range / colours.
 TileChartDraw(g, list, x, y, w, h, c, id) {
-    TileLabel(g, list, x, y, w, c)
     mets := TileMetrics(id), rng := TileRange(id), typ := TileType(id)
+    if (mets.Length && (typ = "pace" || typ = "reach" || typ = "wow"))
+        return TileSpecialDraw(g, list, x, y, w, h, c, id, typ, mets, rng)
     if !mets.Length {
+        TileLabel(g, list, x, y, w, c)
         TileSub(g, list, x + 10, y + 40, w - 20, "Pick a metric (•••)")
         return
     }
-    n := (rng = "all") ? 35 : Integer(rng)
+    n := (rng = "all") ? 35 : (rng = "m") ? Integer(A_DD) : Integer(rng)
     ser := [], cols := [], names := [], tot := [], curTot := 0, prevTot := 0
     for i, m in mets {
-        both := TileMetricSeries(m, n * 2, c.daily)    ; previous period, then this period
-        cur := [], s := 0
+        isCum := (SubStr(m, 1, 4) = "cum:"), bm := isCum ? SubStr(m, 5) : m
+        both := TileMetricSeries(bm, n * 2, c.daily)   ; previous period, then this period
+        cur := [], s := 0, days := 0
         for j, v in both {
-            if (j > n)
-                cur.Push(v), s += v
-            else
+            if (j > n) {
+                s += v, days += (m != "x:reach" || ReachDay(c.daily, FormatTime(DateAdd(A_Now, j - n * 2, "Days"), "yyyyMMdd")) >= 0) ? 1 : 0
+                cur.Push(isCum ? s : v)                ; running total restarts at the start of this period
+            } else
                 prevTot += v
         }
+        if (m = "x:reach")                             ; a rate: the "total" is the average of the days that had calls
+            s := days ? s / days : 0
         ser.Push(cur), tot.Push(s), curTot += s
         cols.Push(TileColor(id, m, i))
         names.Push(StrReplace(TileMetricName(m), "&&", "&"))
     }
-    if (n = 1 && (typ = "line" || typ = "multi" || typ = "area" || typ = "heat"))
+    if (n = 1 && (typ = "line" || typ = "multi" || typ = "area" || typ = "heat" || typ = "total"))
         typ := "num"                                   ; one day: a line / heatmap has nothing to show
-    if (typ = "pie")                                   ; shares of mixed units (min, $, counts) mean nothing: bars instead
+    if (typ = "pie" || typ = "stack")                  ; shares / stacks of mixed units (min, $, counts) mean nothing
         for m in mets
             if (TileUnit(m) != TileUnit(mets[1]))
-                typ := "bar"
+                typ := (typ = "pie") ? "bar" : "col"
+    nm := ""
+    if (id = "tpl_cumdet" && mets[1] = "cum:c:money")  ; the total goes in the title
+        nm := "Detention $ this month · $" Money(tot[1])
+    TileLabel(g, list, x, y, w, c, nm)
     cw := w - 20, ch := h - 38
     TilePic(g, list, x + 10, y + 30, cw, ch, () => TileChartBmp(cw, ch, typ, ser, cols, names, tot, n, mets, curTot, prevTot))
+}
+
+; Chart types with their own data: "pace" (today by hour vs a usual same weekday), "wow" (this week vs
+; last week, Mon-Fri, first chosen metric) and "reach" (answered / reached calls, big % + sparkline).
+TileSpecialDraw(g, list, x, y, w, h, c, id, typ, mets, rng) {
+    m1 := mets[1], base := (SubStr(m1, 1, 4) = "cum:") ? SubStr(m1, 5) : m1
+    col := TileColor(id, m1, 1), dim := UI_DIM, nm := "", ex := {}
+    cw := w - 20, ch := h - 38
+    if (typ = "pace") {
+        p := PaceData(), nm := "Pace (all actions) vs a usual " FormatTime(, "dddd")     ; always all actions: the metric pick is ignored
+        ser := [p.cur, p.avg], cols := [col, dim]
+        sub := (p.samples = 0) ? "" : (p.diff = 0) ? " · right on pace" : " · " (p.diff > 0 ? "+" : "-") Abs(p.diff) (p.diff > 0 ? " ahead" : " behind")
+        names := ["Today" sub, p.samples ? "Usual " FormatTime(, "dddd") " (avg of " p.samples ")" : "Usual day (no history yet)"]
+        xl := []
+        Loop 15 {                                      ; point i = total by the END of hour 5+i, so labelled 6+i ("7a" = 6:00-6:59)
+            hh := 6 + A_Index
+            xl.Push((hh > 12 ? hh - 12 : hh) (hh >= 12 ? "p" : "a"))
+        }
+        ex := {xl: xl, len: [p.len, p.samples ? 15 : 0], dash: [false, true]}
+        tot := [0, 0], n := 15, mt := ["c:all", "c:all"]
+    } else if (typ = "wow") {
+        sinceMon := Mod(Integer(A_WDay) + 5, 7)        ; Monday = 0 ... Sunday = 6
+        sr := TileMetricSeries(base, 28, c.daily), a := [], b := [], sa := 0, sb := 0
+        Loop 5 {
+            k := A_Index - 1
+            if (sinceMon - k >= 0) {                   ; this week's days up to today (weekend: all five)
+                v := sr[28 - (sinceMon - k)]
+                a.Push(v), sa += v
+            }
+            v2 := sr[28 - (sinceMon + 7 - k)]
+            b.Push(v2), sb += v2
+        }
+        if (m1 != base) {                              ; running total of the week
+            r := 0
+            for i, v in a
+                r += v, a[i] := r
+            r := 0
+            for i, v in b
+                r += v, b[i] := r
+            sa := a.Length ? a[a.Length] : 0, sb := b[b.Length]
+        }
+        nm := "This week vs last week"
+        ser := [a, b], cols := [col, dim], tot := [sa, sb], n := 5, mt := [m1, m1]
+        names := ["This week · " TileFmt(m1, sa), "Last week · " TileFmt(m1, sb)]
+        ex := {xl: ["Mon", "Tue", "Wed", "Thu", "Fri"], len: [a.Length, 5], dash: [false, true]}
+        while (a.Length < 5)
+            a.Push(0)
+    } else {                                           ; reach
+        n := (rng = "30") ? 30 : (rng = "all") ? 35 : 7
+        vals := []
+        Loop n
+            vals.Push(ReachDay(c.daily, FormatTime(DateAdd(A_Now, A_Index - n, "Days"), "yyyyMMdd")))
+        t0 := FormatTime(, "yyyyMMdd"), ok := IniNum(c.daily, t0 "_k_confirm"), na := IniNum(c.daily, t0 "_k_noanswer")
+        ex := {reach: vals, txt: vals[n] < 0 ? "—" : vals[n] "%"
+            , sub: (ok + na > 0) ? ok " of " (ok + na) " calls reached today" : "no calls yet today", days: n}
+        ser := [vals], cols := [col], names := ["Reach rate"], tot := [0], mt := ["x:reach"]
+        nm := "Reach rate today"
+    }
+    TileLabel(g, list, x, y, w, c, nm)
+    TilePic(g, list, x + 10, y + 30, cw, ch, () => TileChartBmp(cw, ch, typ, ser, cols, names, tot, n, mt, 0, 0, ex))
+}
+
+; Today's actions per hour (from [hours], cumulative) vs the average of the same weekday in the last 4 weeks.
+; Plotted for hours 6..20 (15 points; earlier hours are inside the first point). Returns {cur, avg, len, samples, diff}.
+PaceData() {
+    hrs := IniSection("hours"), nowH := Integer(FormatTime(, "H")), t0 := FormatTime(, "yyyyMMdd")
+    cur := [], avg := [], samples := 0
+    Loop 24
+        cur.Push(IniNum(hrs, t0 Format("{:02}", A_Index - 1))), avg.Push(0)
+    Loop 4 {
+        d := FormatTime(DateAdd(A_Now, -7 * A_Index, "Days"), "yyyyMMdd"), row := [], got := false
+        Loop 24 {
+            v := IniNum(hrs, d Format("{:02}", A_Index - 1))
+            row.Push(v), got := got || v > 0
+        }
+        if !got                                        ; a day off / no data: not part of the average
+            continue
+        samples++
+        Loop 24
+            avg[A_Index] += row[A_Index]
+    }
+    cc := [], ac := [], rc := 0, ra := 0
+    Loop 24 {
+        rc += cur[A_Index], ra += samples ? avg[A_Index] / samples : 0
+        cc.Push(rc), ac.Push(Round(ra))
+    }
+    pc := [], pa := []
+    Loop 15 {
+        hr := 5 + A_Index                              ; point = cumulative up to the end of this hour
+        pc.Push(cc[hr + 1]), pa.Push(ac[hr + 1])
+    }
+    ; "ahead / behind" is measured at the end of the last FULL hour (index nowH = hours 0..nowH-1), so it never dips early in an hour
+    diff := (nowH >= 1) ? cc[nowH] - ac[nowH] : 0
+    return {cur: pc, avg: pa, len: (nowH < 6) ? 1 : Min(15, nowH - 5), samples: samples, diff: diff}
 }
 
 ; Text with GDI+ (logical pixels). al: 0 left, 1 centre, 2 right. Vertically centred in the box.
@@ -5714,7 +6490,7 @@ GdipSeg(gfx, argb, pw, x1, y1, x2, y2) {
 }
 
 ; The chart bitmap of a metric tile (wl x hl logical px). ser = one value array per metric (oldest -> newest).
-TileChartBmp(wl, hl, typ, ser, cols, names, tot, n, mets, curTot, prevTot) {
+TileChartBmp(wl, hl, typ, ser, cols, names, tot, n, mets, curTot, prevTot, ex := "") {
     bg := UI_PANEL, dimC := UI_DIM, txtC := UI_TEXT, w := wl, h := hl, m := ser.Length
     cv := GdipCanvas(wl, hl, bg), gfx := cv.gfx
     tx := {gfx: gfx, ff: 0, sf: []}, err := ""
@@ -5740,6 +6516,16 @@ TileChartBmp(wl, hl, typ, ser, cols, names, tot, n, mets, curTot, prevTot) {
         for mt in mets
             if (TileUnit(mt) != TileUnit(mets[1]))
                 mixed := true
+        if (typ = "stack") {                           ; stacked columns: the tallest stack sets the scale
+            top := 0
+            Loop n {
+                j := A_Index, st := 0
+                for s in ser
+                    st += s[j]
+                top := Max(top, st)
+            }
+        }
+        hasEx := IsObject(ex)
         f0 := (v) => TileFmt(mets[1], v)               ; only used when not mixed
         argb := (hex, a := 255) => (a << 24) | Integer("0x" hex)
         pser := ser, ptop := top, smax := []           ; pser/ptop = what the line/column charts plot
@@ -5778,6 +6564,58 @@ TileChartBmp(wl, hl, typ, ser, cols, names, tot, n, mets, curTot, prevTot) {
                     GdipTxt(tx, nm, 12, yy, w * 0.55 - 14, 15, dimC, 10)
                     yy += 15
                 }
+        } else if (typ = "reach") {                    ; big % today + sparkline of the daily %
+            vals := ex.reach, nv := vals.Length, side := (w >= h * 1.5)
+            sz := Max(14, Min(h * (side ? 0.55 : 0.34), 40))
+            bw2 := side ? w * 0.42 : w
+            GdipTxt(tx, ex.txt, 0, side ? (h - sz * 1.35) / 2 - 8 : 0, bw2, sz * 1.35, txtC, sz, true)
+            GdipTxt(tx, ex.sub, 0, side ? (h - sz * 1.35) / 2 + sz * 1.35 - 8 : sz * 1.35, bw2, 15, dimC, 9.5)
+            sx := side ? w * 0.45 : 0, sy := side ? 6 : sz * 1.35 + 20, sw2 := w - sx - 6, sh2 := h - sy - 16
+            if (sh2 >= 12 && sw2 >= 30 && nv >= 2) {
+                GdipSeg(gfx, argb(dimC, 55), 1, sx, sy, sx + sw2, sy)
+                GdipSeg(gfx, argb(dimC, 55), 1, sx, sy + sh2, sx + sw2, sy + sh2)
+                GdipTxt(tx, TileDayLbl(1, nv), sx, sy + sh2 + 1, 60, 14, dimC, 9, false, 0)
+                GdipTxt(tx, "Today", sx + sw2 - 60, sy + sh2 + 1, 60, 14, dimC, 9, false, 2)
+                prevX := "", prevY := ""
+                for i, v in vals {                     ; days without calls leave a gap
+                    px := sx + (i - 1) * sw2 / (nv - 1)
+                    if (v < 0) {
+                        prevX := ""
+                        continue
+                    }
+                    py := sy + sh2 - sh2 * v / 100
+                    if (prevX != "")
+                        GdipSeg(gfx, argb(cols[1]), 2, prevX, prevY, px, py)
+                    GdipShape(gfx, argb(cols[1]), px - 2.5, py - 2.5, 5, 5, "e")
+                    prevX := px, prevY := py
+                }
+            }
+        } else if (top <= 0 && (typ = "pace" || typ = "wow" || typ = "stack")) {
+            GdipTxt(tx, "No data yet", 0, 0, w, h, dimC, 10.5, false, 1)
+        } else if (typ = "total") {                    ; big total + a small area of the running total
+            cum := [], rsum := 0, isc := (SubStr(mets[1], 1, 4) = "cum:")
+            for v in ser[1]
+                rsum := isc ? v : rsum + v, cum.Push(rsum)
+            big := f0(tot[1])
+            sz := Max(14, Min(h * 0.36, 34, (w - 2) / Max(3, StrLen(big)) / 0.58))
+            GdipTxt(tx, big, 0, 0, w, sz * 1.35, txtC, sz, true)
+            ay0 := sz * 1.35 + 4, ay1 := h - 2, mx := cum.Length ? cum[cum.Length] : 0
+            if (mx <= 0 || n < 2 || ay1 - ay0 < 12)
+                GdipTxt(tx, mx <= 0 ? "No data yet" : "last " n " days", 0, ay0, w, 15, dimC, 10)
+            else {
+                pts := Buffer(8 * (n + 2))
+                Loop n
+                    NumPut("Float", (A_Index - 1) * (w - 2) / (n - 1) + 1, "Float", ay1 - (ay1 - ay0) * cum[A_Index] / mx, pts, (A_Index - 1) * 8)
+                NumPut("Float", w - 1, "Float", ay1, "Float", 1, "Float", ay1, pts, n * 8)
+                br := 0, pen := 0
+                DllCall("gdiplus\GdipCreateSolidFill", "UInt", argb(cols[1], 85), "Ptr*", &br)
+                DllCall("gdiplus\GdipFillPolygon2", "Ptr", gfx, "Ptr", br, "Ptr", pts, "Int", n + 2)
+                DllCall("gdiplus\GdipDeleteBrush", "Ptr", br)
+                DllCall("gdiplus\GdipCreatePen1", "UInt", argb(cols[1]), "Float", 2, "Int", 2, "Ptr*", &pen)
+                DllCall("gdiplus\GdipSetPenLineJoin", "Ptr", pen, "Int", 2)
+                DllCall("gdiplus\GdipDrawLines", "Ptr", gfx, "Ptr", pen, "Ptr", pts, "Int", n)
+                DllCall("gdiplus\GdipDeletePen", "Ptr", pen)
+            }
         } else if (typ = "heat") {
             lw := Min(64, w * 0.3), gx := lw + 4, gw := w - gx, gh := h - 16, cwd := gw / n
             mr := Min(m, Max(1, Floor(gh / 12))), rowH := gh / mr          ; rows that fit (>= 12 high)
@@ -5882,16 +6720,32 @@ TileChartBmp(wl, hl, typ, ser, cols, names, tot, n, mets, curTot, prevTot) {
                 GdipSeg(gfx, argb(dimC, 55), 1, lm, gy, w - 4, gy)
             GdipTxt(tx, yl, 0, py0 - 8, lm - 3, 16, dimC, 9.5, false, 2)
             GdipTxt(tx, "0", 0, py1 - 8, lm - 3, 16, dimC, 9.5, false, 2)
-            isCol := (typ = "col")
-            pitch := isCol ? (px1 - px0) / n : (px1 - px0) / (n - 1)
+            isCol := (typ = "col" || typ = "stack")
+            pitch := isCol ? (px1 - px0) / n : (px1 - px0) / Max(1, n - 1)
             step := Max(1, Ceil(34 / pitch))
             Loop n {                                   ; x labels, thinned back from today
                 if (Mod(n - A_Index, step) != 0)
                     continue
                 xj := isCol ? px0 + (A_Index - 0.5) * pitch : px0 + (A_Index - 1) * pitch
-                GdipTxt(tx, TileDayLbl(A_Index, n), xj - 20, py1 + 1, 40, 14, dimC, 9.5, false, 1)
+                GdipTxt(tx, (hasEx && ex.HasProp("xl")) ? ex.xl[A_Index] : TileDayLbl(A_Index, n), xj - 20, py1 + 1, 40, 14, dimC, 9.5, false, 1)
             }
-            if isCol {
+            if (typ = "stack") {
+                bw := Min(pitch * 0.7, 44)
+                Loop n {
+                    j := A_Index, yb := py1, st := 0
+                    for i, s in ser {
+                        v := s[j], st += v
+                        if (v <= 0)
+                            continue
+                        sh := Max(1, (py1 - py0) * v / ptop), bxx := px0 + (j - 1) * pitch + (pitch - bw) / 2
+                        GdipShape(gfx, argb(cols[i]), bxx, yb - sh, bw, sh)
+                        yb -= sh
+                    }
+                    ft := Thou(st)
+                    if (st > 0 && pitch >= StrLen(ft) * 6 + 2 && yb - 13 >= 12)
+                        GdipTxt(tx, ft, px0 + (j - 1) * pitch, yb - 14, pitch, 14, txtC, 9.5, false, 1)
+                }
+            } else if isCol {
                 bw := Min(pitch * 0.8 / m, 44), gwid := bw * m
                 Loop n {
                     j := A_Index
@@ -5908,10 +6762,13 @@ TileChartBmp(wl, hl, typ, ser, cols, names, tot, n, mets, curTot, prevTot) {
                 }
             } else {
                 for i, s in pser {
+                    ln := (hasEx && ex.HasProp("len")) ? Min(n, ex.len[i]) : n     ; points to draw (today so far, ...)
+                    if (ln < 1)
+                        continue
                     pts := Buffer(8 * (n + 2))
-                    Loop n
+                    Loop ln
                         NumPut("Float", px0 + (A_Index - 1) * pitch, "Float", (ptop > 0) ? py1 - (py1 - py0) * s[A_Index] / ptop : py1, pts, (A_Index - 1) * 8)
-                    if (typ = "area") {
+                    if (typ = "area" && ln = n) {
                         NumPut("Float", px0 + (n - 1) * pitch, "Float", py1, "Float", px0, "Float", py1, pts, n * 8)
                         br := 0
                         DllCall("gdiplus\GdipCreateSolidFill", "UInt", argb(cols[i], 85), "Ptr*", &br)
@@ -5921,11 +6778,16 @@ TileChartBmp(wl, hl, typ, ser, cols, names, tot, n, mets, curTot, prevTot) {
                     pen := 0
                     DllCall("gdiplus\GdipCreatePen1", "UInt", argb(cols[i]), "Float", 2, "Int", 2, "Ptr*", &pen)
                     DllCall("gdiplus\GdipSetPenLineJoin", "Ptr", pen, "Int", 2)
-                    DllCall("gdiplus\GdipDrawLines", "Ptr", gfx, "Ptr", pen, "Ptr", pts, "Int", n)
+                    if (hasEx && ex.HasProp("dash") && ex.dash[i])
+                        DllCall("gdiplus\GdipSetPenDashStyle", "Ptr", pen, "Int", 1)     ; dashed = the comparison line
+                    if (ln >= 2)
+                        DllCall("gdiplus\GdipDrawLines", "Ptr", gfx, "Ptr", pen, "Ptr", pts, "Int", ln)
                     DllCall("gdiplus\GdipDeletePen", "Ptr", pen)
-                    if (n <= 14)
-                        Loop n
-                            GdipShape(gfx, argb(cols[i]), NumGet(pts, (A_Index - 1) * 8, "Float") - 2.5, NumGet(pts, (A_Index - 1) * 8 + 4, "Float") - 2.5, 5, 5, "e")
+                    if (n <= 14 || (hasEx && n > 14 && !(ex.HasProp("dash") && ex.dash[i])))     ; short series: a dot per point; "now" dot on long ones
+                        Loop (n <= 14 ? ln : 1) {
+                            dj := (n <= 14) ? A_Index : ln
+                            GdipShape(gfx, argb(cols[i]), NumGet(pts, (dj - 1) * 8, "Float") - 2.5, NumGet(pts, (dj - 1) * 8 + 4, "Float") - 2.5, 5, 5, "e")
+                        }
                 }
             }
         }
@@ -6708,48 +7570,75 @@ ScreenText(maxItems := 600) {
 ; =====================================================================
 PICKER_ITEMS := [["reply", PodReply], ["replyupd", UpdateReply], ["confirm", ConfirmedInfo], ["noanswer", NoAnswer]
                , ["update", UpdateRequest], ["driver", DriverDetails], ["podreq", PodRequest], ["eta", EtaRequest], ["detention", Detention]
-               , ["layover", Layover], ["forward", PodForward]]
+               , ["layover", Layover], ["forward", PodForward], ["lumper", LumperRequest, "Lumper request"]]   ; 3rd = name for entries with no hotkey
 
 ReplyPicker() {
     items := []
-    for it in PICKER_ITEMS
-        items.Push({name: BINDS_DEF[it[1]][3], keys: KeyText(BINDS.Has(it[1]) ? BINDS[it[1]] : BINDS_DEF[it[1]][1]), fn: it[2]})
-    for trig, txt in CUSTOM
-        items.Push({name: StrReplace(SubStr(txt, 1, 40), "`n", " ") (StrLen(txt) > 40 ? "…" : ""), keys: CustomLabel(trig), fn: CustomRunFn(txt)})
-    if (items.Length > 14)                            ; 1-9 and 0 have number keys, the rest click
-        items.Length := 14
+    for pi, it in PICKER_ITEMS {                      ; num = fixed number key (slot in the list: 1-9, 0 = 10th)
+        if (it.Length >= 3)                           ; picker-only entry: no key combo
+            items.Push({id: it[1], num: pi <= 10 ? pi : 0, name: it[3], keys: "", fn: it[2]})
+        else
+            items.Push({id: it[1], num: pi <= 10 ? pi : 0, name: BINDS_DEF[it[1]][3], keys: KeyText(BINDS.Has(it[1]) ? BINDS[it[1]] : BINDS_DEF[it[1]][1]), fn: it[2]})
+    }
+    for trig, txt in CUSTOM {
+        items.Push({id: "c_" RegExReplace(StrReplace(StrReplace(StrReplace(StrReplace(trig, "^", "C"), "!", "A"), "+", "S"), "#", "W"), "\W", "_"), num: 0, name: StrReplace(SubStr(txt, 1, 40), "`n", " ") (StrLen(txt) > 40 ? "…" : ""), keys: CustomLabel(trig), fn: CustomRunFn(txt)})
+    }
+    if (items.Length > 15)                            ; 1-9 and 0 have number keys, the rest click
+        items.Length := 15
+    ; ---- smart order: best match for the open email first, then your habits for this time of day ----
+    sug := PickerSuggest(items)                       ; {idx, why} or {idx: 0}
+    bucket := A_Hour < 11 ? "am" : A_Hour <= 14 ? "mid" : "pm"
+    last := ""
+    try last := IniRead(INI_FILE, "picker", "last", "")
+    cnt := []
+    for i, it in items {
+        c := 0
+        try c := Integer(IniRead(INI_FILE, "picker", it.id "_" bucket, 0))
+        cnt.Push(c)
+    }
+    order := []                                       ; item indexes, best first; ties keep the list order
+    if sug.idx
+        order.Push(sug.idx)
+    Loop items.Length {
+        best := 0
+        for i, it in items {
+            skip := false
+            for o in order
+                if (o = i)
+                    skip := true
+            if (!skip && (!best || cnt[i] > cnt[best]))
+                best := i
+        }
+        if best
+            order.Push(best)
+    }
     W := 380, X := 16, rowH := 30
     g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")
     g.BackColor := UI_BG
     g.MarginX := 0, g.MarginY := 0
     g.AddText("x0 y0 w" W " h4 Background" UI_ACCENT)
     g.SetFont("s9 w700 c" UI_ACCENT, "Segoe UI")
-    g.AddText("x" X " y12 w" (W - 2 * X), "PICK ONE")
+    hdr := g.AddText("x" X " y12 w170", "PICK ONE")
+    g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
+    hint := g.AddText("x" (X + 170) " y13 w" (W - 2 * X - 170) " Right", sug.idx ? "suggested: " sug.why : "")
     rows := []
-    y := 34
-    heads := Map(1, "QUICK REPLIES", 5, "CHASING CARRIERS", 11, "PAPERWORK & SYSTEM", 12, "YOURS")
+    y0 := 34
     for i, it in items {
-        if heads.Has(i) && (i <= PICKER_ITEMS.Length || i = PICKER_ITEMS.Length + 1) {
-            g.SetFont("s7 w700 c" UI_DIM, "Segoe UI")
-            g.AddText("x" X " y" (y + (i > 1 ? 4 : 0)) " w200 +0x80", heads[i])
-            y += (i > 1 ? 20 : 16)
-        }
-        num := i <= 9 ? i : i = 10 ? 0 : ""
         g.SetFont("s10 w700 c" UI_ACCENT, "Segoe UI")
-        a := g.AddText("x" X " y" y " w28 h" (rowH - 4) " Center +0x200 Background" UI_PANEL, num)
+        a := g.AddText("x" X " y" y0 " w28 h" (rowH - 4) " Center +0x200 Background" UI_PANEL, "")
         g.SetFont("s10 w400 c" UI_TEXT, "Segoe UI")
-        b := g.AddText("x" (X + 32) " y" y " w" (W - 2 * X - 32 - 110) " h" (rowH - 4) " +0x200 +0xC Background" UI_PANEL, "  " it.name)
+        b := g.AddText("x" (X + 32) " y" y0 " w" (W - 2 * X - 32 - 110) " h" (rowH - 4) " +0x200 +0xC Background" UI_PANEL, "  " it.name)
         g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
-        c := g.AddText("x" (W - X - 110) " y" y " w110 h" (rowH - 4) " Right +0x200 Background" UI_PANEL, it.keys "  ")
+        c := g.AddText("x" (W - X - 110) " y" y0 " w110 h" (rowH - 4) " Right +0x200 Background" UI_PANEL, it.keys "  ")
         for ctl in [a, b, c]
             ctl.OnEvent("Click", ClickFn(i))
         rows.Push([a, b, c])
-        y += rowH
     }
     g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
-    g.AddText("x" X " y" (y + 4) " w" (W - 2 * X) " Center", "number or click   ·   Esc closes")
-    H := y + 28
-    state := {sel: 0, pick: 0}
+    foot := g.AddText("x" X " y" (y0 + items.Length * rowH + 4) " w" (W - 2 * X) " Center", "type to filter  ·  1-9 = fixed slots  ·  Enter = top")
+    H := y0 + items.Length * rowH + 28
+    state := {sel: sug.idx ? 1 : 0, pick: 0, filter: "", vis: []}
+    Refresh()
     Rounded(g.Hwnd)
     FrontScreen(&l, &t, &r, &bt)
     sw := Round(W * A_ScreenDPI / 96), sh := Round(H * A_ScreenDPI / 96)
@@ -6757,42 +7646,134 @@ ReplyPicker() {
     GlassPopup(g)                                        ; glass theme: see-through like the menu
     KeyWait("Ctrl", "T1"), KeyWait("Alt", "T1")
     Loop {
-        ih := InputHook("L1 T15", "{Esc}{Enter}{Up}{Down}")
+        ih := InputHook("L1 T15", "{Esc}{Enter}{Up}{Down}{Backspace}")
         ih.Start()
         while ih.InProgress && state.pick = 0
             Sleep(20)
         ih.Stop()
         if state.pick
             break
-        if (ih.EndKey = "Up" || ih.EndKey = "Down") {
-            state.sel := Mod(state.sel - 1 + (ih.EndKey = "Down" ? 1 : -1) + items.Length * 2, items.Length) + 1
-            Highlight()
+        if (ih.EndReason = "Timeout")
+            break
+        k := ih.EndKey
+        if (k = "Up" || k = "Down") {
+            if state.vis.Length {
+                state.sel := Mod(state.sel - 1 + (k = "Down" ? 1 : -1) + state.vis.Length * 2, state.vis.Length) + 1
+                Highlight()
+            }
             continue
         }
-        if (ih.EndKey = "Enter" && state.sel)
-            state.pick := state.sel
-        else if RegExMatch(ih.Input, "^\d$") {
-            n := ih.Input = "0" ? 10 : Integer(ih.Input)
-            if (n >= 1 && n <= items.Length)
-                state.pick := n
+        if (k = "Enter") {
+            if (state.sel && state.sel <= state.vis.Length)
+                state.pick := state.vis[state.sel]
+            break
         }
-        break
+        if (k = "Esc") {
+            if (state.filter = "")
+                break
+            state.filter := ""                           ; first Esc only clears the filter
+            state.sel := sug.idx ? 1 : 0
+            Refresh()
+            continue
+        }
+        if (k = "Backspace") {
+            state.filter := SubStr(state.filter, 1, -1)
+            state.sel := (state.filter != "" || sug.idx) ? 1 : 0
+            Refresh()
+            continue
+        }
+        ch := ih.Input
+        if RegExMatch(ch, "^\d$") {                      ; digits always pick by the position you see
+            n := ch = "0" ? 10 : Integer(ch)
+            for o in state.vis                           ; fixed number, whatever the order or filter
+                if (items[o].num = n)
+                    state.pick := o
+            if state.pick
+                break
+            continue
+        }
+        if (ch != "" && Ord(ch) >= 32 && StrLen(state.filter) < 20) {
+            state.filter .= ch
+            state.sel := 1
+            Refresh()
+        }
     }
     try g.Destroy()
     if state.pick {
         try Stat("picker")
+        try {
+            id := items[state.pick].id
+            n := Integer(IniRead(INI_FILE, "picker", id "_" bucket, 0))
+            IniWrite(n + 1, INI_FILE, "picker", id "_" bucket)
+            IniWrite(id, INI_FILE, "picker", "last")
+        }
         Guarded(items[state.pick].fn)
     }
     return
 
     ClickFn(i) => (*) => (state.pick := i)
+    ; shows only the items matching the filter, in smart order, with numbers by position
+    Refresh() {
+        vis := []
+        for o in order
+            if (state.filter = "" || InStr(items[o].name, state.filter))
+                vis.Push(o)
+        state.vis := vis
+        pos := Map()
+        for p, o in vis
+            pos[o] := p
+        for i, row in rows {
+            if pos.Has(i) {
+                p := pos[i]
+                it := items[i]
+                row[1].Text := it.num ? (it.num = 10 ? 0 : it.num) : ""
+                row[2].Text := "  " (it.id = last ? "★ " : "") (sug.idx = i && state.filter = "" ? "• " : "") it.name
+                for ctl in row
+                    ctl.Move(, y0 + (p - 1) * rowH)
+                for ctl in row
+                    ctl.Visible := true
+            } else
+                for ctl in row
+                    ctl.Visible := false
+        }
+        hdr.Text := state.filter = "" ? "PICK ONE" : "FILTER: " state.filter
+        Highlight()
+    }
     Highlight() {
         for i, row in rows
             for ctl in row {
-                ctl.Opt("Background" (i = state.sel ? "" UI_HOVER "" : UI_PANEL))
+                ctl.Opt("Background" (state.sel && state.sel <= state.vis.Length && state.vis[state.sel] = i ? "" UI_HOVER "" : UI_PANEL))
                 ctl.Redraw()
             }
     }
+}
+
+; Looks at the open email (UIA, nothing is clicked, bounded read) and guesses which item
+; fits. Returns {idx: item index or 0, why: short reason}. Any failure = no suggestion.
+PickerSuggest(items) {
+    txt := ""
+    try txt := ScreenText(250)
+    if (txt = "")
+        return {idx: 0, why: ""}
+    podWhy := PodEvidence(txt)
+    rules := [["i)\blumper\b", "lumper", "lumper mentioned"]
+            , podWhy != "" ? ["i)[\s\S]", "reply", podWhy] : ["i)(*FAIL)", "reply", ""]
+            , ["i)\bdetention\b|\bwaiting\b|wait\s+time", "detention", "detention / waiting"]
+            , ["i)\bETA\b|where\s+is|\bstatus\b", "eta", "asking for ETA / status"]
+            , ["i)\bupdate\b", "update", "update mentioned"]]
+    score := Map()
+    why := Map()
+    for r in rules
+        if RegExMatch(txt, r[1], &m) {
+            score[r[2]] := (score.Has(r[2]) ? score[r[2]] : 0) + 1
+            why[r[2]] := r[3]
+        }
+    best := 0, bestScore := 0
+    for r in rules                                   ; rule order breaks ties
+        for i, it in items
+            if (it.id = r[2] && score.Has(r[2]) && score[r[2]] > bestScore)
+                best := i, bestScore := score[r[2]]
+    return best ? {idx: best, why: why[items[best].id]} : {idx: 0, why: ""}
 }
 
 CustomRunFn(txt) => () => CustomType(txt)
@@ -6877,7 +7858,7 @@ TourStart() {
 }
 
 TourKeysOn(*) {
-    if !TOUR.on || !IsObject(MNU.gui)
+    if !TOUR.on || !IsObject(MNU.gui) || HkOpen()          ; a Haulkey menu is open: its keys win
         return false
     return WinActive("ahk_id " MNU.gui.Hwnd) || (IsObject(TOUR.bub) && WinActive("ahk_id " TOUR.bub.Hwnd))
 }
@@ -7401,8 +8382,15 @@ SelfCheck() {
 ; Value on the line after a label ("-" or nothing = "")
 Field(raw, label) {
     v := Trim(Grab(raw, "i)\b" label "\s*[\r\n]+[ \t]*([^\t\r\n]+)"))
-    return Placeholder(v) ? "" : v
+    return (Placeholder(v) || IsFieldLabel(v)) ? "" : v
 }
+
+; An empty box makes the next line (the next label) look like the value,
+; e.g. Special Services empty -> "Commodity". Such a value is not data.
+IsFieldLabel(v) => RegExMatch(Trim(v), "i)^(Special\s*(Requirements|Services|Instructions)|Load\s*Notes|Notes|Comments|Commodity"
+    . "|Weight|Equipment|Tracking\s*Type|Loaded\s*Miles|Total\s*Miles|Miles\s*to\s*Pick\s*-?up|Booked\s*(Price|Date\s*/\s*Time|With|Empty\s*City.*)"
+    . "|Carrier(\s*Name)?|Driver\s*(Information|[12]\s*(Name|Phone(\s*Number)?))|Tractor\s*Number|Trailer\s*Number|Phone\s*Number"
+    . "|Empty\s*(City.*|Date\s*/\s*Time)|Load\s*ID|Ordered\s*By|Primary\s*Contact|Carrier\s*Contact|Stop\s*Information|Load\s*Story)\s*:?\s*\*?$")
 
 ; The TMS shows grey filler text in empty boxes ("No Tractor Number",
 ; "Driver 1 Phone", "No Equipment"). That isn't real data: treat it as empty.
@@ -7903,6 +8891,16 @@ CallCard(d) {
         pu := d.pickup.addr != "" ? d.pickup.addr ", " d.pickup.city : d.pickup.city
         if (pu = "")
             return ShowNote("No pickup city on this load", UI_WARN)
+        if SameCity(from, d.pickup.city) {              ; no route to draw: already there = 0 miles
+            if (Trim(edits["dhMiles"].Value) = "") {
+                edits["dhMiles"].Value := "0"
+                Tint(edits["dhMiles"])
+            }
+            ShowNote("Same city as the pickup: no map needed, no drive time", UI_GOOD)
+            Log("  call card map: same city, 0 miles")
+            RuleCheck()
+            return
+        }
         url := "https://www.google.com/maps/dir/?api=1&travelmode=driving&origin=" UrlEnc(from) "&destination=" UrlEnc(pu)
         Log("  call card map: empty -> pickup")
         ; a Google Maps tab that's already open shows the OLD route: remember its title and skip it
@@ -8540,11 +9538,17 @@ SuggestEta(emptyMins, need) {
     return {hhmm: Format("{:02}:{:02}", sug // 60, Mod(sug, 60)), days: (emptyMins + need) // 1440}
 }
 
+; Same city? Case, spaces and punctuation don't matter ("Springfield, IL" = "SPRINGFIELD IL")
+SameCity(a, b) {
+    a := StrLower(RegExReplace(a, "[^\w]")), b := StrLower(RegExReplace(b, "[^\w]"))
+    return a != "" && a = b
+}
+
 ; miles to pickup + empty time + ETA -> {level: ok/warn/bad/"", text, eta}
 ; (eta = what the ETA would be at 50 mph, offered when the ETA box is empty)
 DeadheadCheck(milesTxt, emptyTxt, etaTxt, emptyNow := false, team := false) {
     mi := RegExReplace(milesTxt, "[^\d.]")
-    if (mi = "" || !IsNumber(mi) || mi <= 0)
+    if (mi = "" || !IsNumber(mi))                          ; 0 is valid (already at the pickup city)
         return {level: "", text: "Miles to pickup: Open map, then type the miles here → checked at " DH_MPH " mph", eta: ""}
     brk := team ? 0 : Max(0, Ceil(mi / DH_MPH / HOS_DRIVE) - 1)
     need := DeadheadMins(mi, team)
@@ -8553,6 +9557,8 @@ DeadheadCheck(milesTxt, emptyTxt, etaTxt, emptyNow := false, team := false) {
         now := ZoneNow("CT"), e := {date: SubStr(now, 1, 8), mins: SubStr(now, 9, 2) * 60 + SubStr(now, 11, 2)}
     }
     needTxt := Round(mi) " mi ÷ " DH_MPH " = " HrsMin(need - brk * HOS_BREAK * 60) (brk ? " + " brk " × " HOS_BREAK " hr break" : "")
+    if (mi + 0 = 0)
+        needTxt := "0 mi (same city) = 0 min"
     if (e.mins < 0)
         return {level: "", text: needTxt " · type the empty time to check the ETA", eta: ""}
     t := CardTime(etaTxt)
@@ -8667,7 +9673,7 @@ TripCheck(d, emptyCity, emptyTxt, etaTxt, dhTxt, team, emptyNow := false) {
         res.etaLocal := FormatTime(DateAdd(arr, ZoneOffset(pu.zone), "Minutes"), "MM/dd/yyyy HH:mm")
     } else {                                            ; no ETA: empty time + miles at 50 mph
         mi := RegExReplace(dhTxt, "[^\d.]")
-        if (eUtc != "" && mi != "" && IsNumber(mi) && mi > 0)
+        if (eUtc != "" && mi != "" && IsNumber(mi))
         {
             arr := DateAdd(eUtc, Round(mi / DH_MPH * 60) + BreakMins(mi, team), "Minutes"), how := "at " DH_MPH " mph"
             loc := DateAdd(arr, ZoneOffset(pu.zone), "Minutes")
@@ -8683,7 +9689,7 @@ TripCheck(d, emptyCity, emptyTxt, etaTxt, dhTxt, team, emptyNow := false) {
     res.arrTxt := arrTxt, res.late := late, res.closeTxt := DayFmt(pu.close, pu.zone), res.early := early
     res.askTxt := QuarterUp(arr, pu.zone, "", true) " " pu.zone
     mi0 := RegExReplace(dhTxt, "[^\d.]")
-    if (mi0 != "" && IsNumber(mi0) && mi0 > 0) {
+    if (mi0 != "" && IsNumber(mi0)) {
         res.miles := mi0
         if (eUtc != "") {
             sn := DateAdd(eUtc, Round(mi0 / DH_MPH * 60) + BreakMins(mi0, team), "Minutes")
@@ -8707,7 +9713,7 @@ TripCheck(d, emptyCity, emptyTxt, etaTxt, dhTxt, team, emptyNow := false) {
     ; the driver can really get there (an ETA that's too fast doesn't count)
     start := DateDiff(arr, pu.open, "Minutes") > 0 ? arr : pu.open
     mi := RegExReplace(dhTxt, "[^\d.]")
-    if (eUtc != "" && mi != "" && IsNumber(mi) && mi > 0) {
+    if (eUtc != "" && mi != "" && IsNumber(mi)) {
         soonest := DateAdd(eUtc, Round(mi / DH_MPH * 60) + BreakMins(mi, team), "Minutes")
         if (DateDiff(soonest, start, "Minutes") > 0)
             start := soonest
@@ -10424,7 +11430,7 @@ FocusTypeName() {
 }
 
 ; Opens a new Front draft and fills To, CC, Subject and a bold greeting
-OpenDraft(toList, cc, subject, name) {
+OpenDraft(toList, cc, subject, name, greet := true) {   ; greet false = no bold greeting line (body starts empty)
     BackToFront()               ; e.g. right after the detention popups close
     Send("{Esc}")
     Short()
@@ -10454,14 +11460,16 @@ OpenDraft(toList, cc, subject, name) {
     Short()
     StartOfBody()
 
-    Send("^b")                  ; bold on
-    Short()
-    SendText(Greeting(name))
-    Short()
-    Send("^b")                  ; bold off
-    Short()
-    Send("{Enter}{Enter}")
-    Short()
+    if greet {
+        Send("^b")              ; bold on
+        Short()
+        SendText(Greeting(name))
+        Short()
+        Send("^b")              ; bold off
+        Short()
+        Send("{Enter}{Enter}")
+        Short()
+    }
     TruckStep()                 ; 5th step: draft is set up
 }
 
