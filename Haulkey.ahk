@@ -7620,7 +7620,10 @@ ReplyPicker() {
     g.SetFont("s9 w700 c" UI_ACCENT, "Segoe UI")
     hdr := g.AddText("x" X " y12 w170", "PICK ONE")
     g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
-    hint := g.AddText("x" (X + 170) " y13 w" (W - 2 * X - 170) " Right", sug.idx ? "suggested: " sug.why : "")
+    hint := g.AddText("x" (X + 170) " y13 w" (W - 2 * X - 170 - 26) " Right", sug.idx ? "suggested: " sug.why : "")
+    g.SetFont("s11 w700 c" UI_DIM, "Segoe UI")
+    xb := g.AddText("x" (W - X - 20) " y8 w22 h22 Center +0x200", "✕")       ; close button
+    xb.OnEvent("Click", (*) => (state.closed := true))
     rows := []
     y0 := 34
     for i, it in items {
@@ -7635,9 +7638,9 @@ ReplyPicker() {
         rows.Push([a, b, c])
     }
     g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
-    foot := g.AddText("x" X " y" (y0 + items.Length * rowH + 4) " w" (W - 2 * X) " Center", "type to filter  ·  1-9 = fixed slots  ·  Enter = top")
+    foot := g.AddText("x" X " y" (y0 + items.Length * rowH + 4) " w" (W - 2 * X) " Center", "type to filter  ·  1-9 = slots  ·  Enter = top  ·  Esc closes")
     H := y0 + items.Length * rowH + 28
-    state := {sel: sug.idx ? 1 : 0, pick: 0, filter: "", vis: []}
+    state := {sel: sug.idx ? 1 : 0, pick: 0, filter: "", vis: [], closed: false}
     Refresh()
     Rounded(g.Hwnd)
     FrontScreen(&l, &t, &r, &bt)
@@ -7648,10 +7651,10 @@ ReplyPicker() {
     Loop {
         ih := InputHook("L1 T15", "{Esc}{Enter}{Up}{Down}{Backspace}")
         ih.Start()
-        while ih.InProgress && state.pick = 0
+        while ih.InProgress && state.pick = 0 && !state.closed
             Sleep(20)
         ih.Stop()
-        if state.pick
+        if (state.pick || state.closed)
             break
         if (ih.EndReason = "Timeout")
             break
