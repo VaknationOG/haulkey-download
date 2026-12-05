@@ -2,6 +2,55 @@
 
 ## Unreleased
 
+- **Fixed:** the menu no longer jumps or flickers when you change a tile,
+  template, theme or colour: it stays exactly where it was.
+- **Changed:** "+ Add tile" is grouped by size (Small, Wide, Tall, Large,
+  Full width) and only lists tiles you don't have yet.
+- **Changed:** the old templates A/B/C are gone; *My day* is the default.
+  If you were on one of them, you get *My day*. *My layout* is kept.
+- **Fixed:** the Clear and Crystal see-through modes run smoother and stay
+  see-through after you drag the menu (they used to fall back to almost
+  Simple).
+- **New:** holiday heads-up. In the 3 workdays before New Year's Day,
+  Memorial Day, Independence Day, Labor Day, Thanksgiving and Christmas, a
+  small card in the corner (once a day) reminds you that shippers and
+  receivers may be closed. The call card also warns when the pickup or
+  delivery is on the holiday or the day after. Tick "Don't show again" to
+  hide a holiday for that year.
+- **New:** three more dashboard templates in the Templates menu:
+  *Mission control* (big week graph, reach rate, work mix, pace, busiest
+  hours, a heatmap by type), *Heat & rhythm* (heatmaps, stacked days,
+  weekday averages, snoozing vs replying, late drivers) and *Scoreboard*
+  (streak, best day, biggest detention, this week vs your best week,
+  running PODs and detention, time saved per hotkey).
+
+- **New:** the call card shows weather at pickup and delivery for the
+  appointment time (snow, heavy rain, ice, storms, strong gusts, extreme
+  cold or heat) and a red chip for severe weather warnings. Nothing shows
+  when the weather is fine. It fills in a moment after the card opens and
+  never slows it down. Turn it off in Settings: *Call card weather*.
+- **New:** the dashboard templates have a bottom row of two graphs each.
+  *My day*: where your day went, and snoozing vs replying. *My week*:
+  your busiest weekday and the 30-day reach rate. *Money & time*:
+  detention $ per week and time saved per hotkey. Three more graphs
+  (PODs this week, this week vs your best week, late drivers by weekday)
+  are in "+ Add tile". Layouts you saved from the old templates still
+  count as templates.
+
+- **Changed:** the Ctrl+Alt+X list is now a button grid: *Pick one*
+  (Received, Call card, Unreachable, Requests ▸) and *For the customer*
+  (Detention, Layover, Forward POD, Lumper), with your own shortcuts below.
+  It opens on the screen you're working on.
+- **Changed:** Ctrl+Alt+N is now *Unreachable*: it writes the "couldn't
+  reach you" reply as before, then copies "Driver and dispatcher are
+  currently unreachable, will try again in 30 minutes." for our system
+  (minutes in Settings).
+
+- **Fixed:** the Friday party can be turned off again: Settings > Friday
+  party (On / Off), or the new "🎉 End party" button (ends it for the rest of
+  the day, everywhere). Work mode also skips it.
+- **Fixed:** the Ctrl+Alt+X list has a ✕ close button and "Esc closes" again.
+
 - **New:** Ctrl+Alt+R is smart: it writes "thank you for hauling" when a POD
   or BOL is attached in the open email, otherwise "thank you for the update",
   and tells you which and why. Ctrl+Alt+E still always writes "update".

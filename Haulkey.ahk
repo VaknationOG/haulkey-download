@@ -43,8 +43,8 @@ global HAULKEY_VERSION := "1.0.0"
 ;   REPLIES (you press send)
 ;    Ctrl+Alt+R   Received, thank you (smart: hauling if a POD is there, else update)
 ;    Ctrl+Alt+E   Received, thank you for the update (manual)
-;    Ctrl+Alt+C   Thank you for confirming... empty / on site  (press E or O)
-;    Ctrl+Alt+N   Couldn't reach you, call my direct number
+;    Ctrl+Alt+C   Call card (thank you for confirming... empty / on site)
+;    Ctrl+Alt+N   Unreachable: copies a short note for our system (no email)
 ;   REQUESTS
 ;    Ctrl+Alt+U   Update request                       [load summary]
 ;    Ctrl+Alt+D   Driver details request               [load summary]
@@ -55,7 +55,7 @@ global HAULKEY_VERSION := "1.0.0"
 ;   FORWARD
 ;    Ctrl+Alt+F   Forward the POD to the customer      [load summary]
 ;   ALL IN ONE
-;    Ctrl+Alt+X   Every reply and request in one list
+;    Ctrl+Alt+X   Picker: button grid of every reply and request (type to filter)
 ;   SNOOZE
 ;    Ctrl+Alt+S   Send & snooze (scroll to a tile and stop, goes after 2 s)
 ;    Ctrl+Alt+Z   Snooze without a message
@@ -159,8 +159,8 @@ BINDS_DEF := Map("reply",      ["^!r", (*) => Guarded(PodReply),      "Received,
                , "forward",    ["^!f", (*) => Guarded(PodForward),    "Forward the POD"]
                , "sendsnooze", ["^!s", (*) => SnoozeKey(),            "Send & snooze"]
                , "snooze",     ["^!z", (*) => SnoozeOnlyKey(),        "Snooze (no message)"]
-               , "confirm",    ["^!c", (*) => Guarded(ConfirmedInfo), "Thank you for confirming / call card"]
-               , "noanswer",   ["^!n", (*) => Guarded(NoAnswer),      "Couldn't reach you"]
+               , "confirm",    ["^!c", (*) => Guarded(ConfirmedInfo), "Call card"]
+               , "noanswer",   ["^!n", (*) => Guarded(Unreachable),   "Unreachable (copy note)"]
                , "update",     ["^!u", (*) => Guarded(UpdateRequest), "Update request"]
                , "driver",     ["^!d", (*) => Guarded(DriverDetails), "Driver details"]
                , "detention",  ["^!t", (*) => Guarded(Detention),     "Detention request"]
@@ -662,6 +662,38 @@ SnoozeKey() {
 }
 
 
+; Unreachable (Ctrl+Alt+N): copies a one-line note for our system. No email is opened or sent.
+Unreachable() {
+    NoAnswer()                                    ; 1) the "couldn't reach you" reply (counts the stat)
+    Sleep(400)                                    ; let the typing finish before the clipboard changes
+    mins := CFG.Has("retrymins") ? CFG["retrymins"] : "30"
+    if !RegExMatch(mins, "^\d+$")
+        mins := "30"
+    A_Clipboard := "Driver and dispatcher are currently unreachable, will try again in " mins " minutes."   ; 2) note for our system
+    try ClipWait(1)
+    UnreachableNote()
+}
+
+; Small note that doesn't block anything and goes away by itself.
+UnreachableNote() {
+    W := 330, H := 44
+    g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000 +E0x20")
+    g.BackColor := UI_BG
+    g.MarginX := 0, g.MarginY := 0
+    g.AddText("x0 y0 w4 h" H " Background" UI_ACCENT)
+    g.SetFont("s10 w600 c" UI_TEXT, "Segoe UI")
+    g.AddText("x16 y0 w" (W - 24) " h" H " +0x200", "✔  Reply ready · note copied for our system")
+    Rounded(g.Hwnd)
+    FrontScreen(&l, &t, &r, &b, true)
+    sw := Round(W * A_ScreenDPI / 96), sh := Round(H * A_ScreenDPI / 96)
+    g.Show("NA x" (l + (r - l - sw) // 2) " y" (b - sh - Round(80 * A_ScreenDPI / 96)) " w" W " h" H)
+    SetTimer(Gone, -2500)
+    Gone() {
+        try g.Destroy()
+    }
+}
+
+; (Not used any more: Ctrl+Alt+N now runs Unreachable.)
 ; Reply: couldn't get hold of anyone, call my direct number (signature has it).
 ; Typed only, you press send.
 NoAnswer() {
@@ -1147,7 +1179,9 @@ FrontWindow() {
 
 ; Friday after 4 PM: party mode everywhere
 ; Friday after 4 PM US Central time (your work clock, not the PC clock)
-PartyNow() => (FormatTime(ZoneNow("CT"), "WDay") = 6 && CtHour() >= 16)
+; Off in Settings, in work mode, or ended for today (PARTY_OFF_DAY, saved in the ini) = no party anywhere
+PartyNow() => (CFG["party"] = "On" && CFG["workmode"] != "On" && PARTY_OFF_DAY != FormatTime(ZoneNow("CT"), "yyyyMMdd")
+    && FormatTime(ZoneNow("CT"), "WDay") = 6 && CtHour() >= 16)
 CtHour() => Integer(FormatTime(ZoneNow("CT"), "H"))
 
 TruckStartX() => TRUCK_FLIP ? TK.W - 12 - TK.truckW : 12
@@ -2494,8 +2528,8 @@ HELP_ROWS := [
     ["", "QUICK REPLIES"],
     ["@reply", "Received, thank you (smart: hauling or update)", false],
     ["@replyupd", "Received, thank you for the update (manual)", false],
-    ["@confirm", "Thank you for confirming / call card", false],
-    ["@noanswer", "Couldn't reach you", false],
+    ["@confirm", "Call card (thank you for confirming)", false],
+    ["@noanswer", "Unreachable (copies a note for our system)", false],
     ["", "CHASING CARRIERS"],
     ["@update", "Update request", true],
     ["@driver", "Driver details request", true],
@@ -2528,13 +2562,18 @@ INI_FILE := A_ScriptDir "\front_hotkeys.ini"
 CFG := Map("speed", "Normal", "anim", "On", "snooze", "1.2", "sound", "Off", "startup", "On"
          , "placement", "On", "browser", "Edge", "popups", "On", "autostart", "Off", "theme", "Dark", "accent", "Green", "workmode", "Off", "wall", "Off", "wallfile", ""
          , "typedwhere", "Front", "recap", "Daily"       ; recap: Daily (daily + weekly cards) / Weekly / Off
-         , "frost", "Off", "clarity", "Smoky"
-         , "lumpermail", "", "lumperpay", "EFS")          ; lumper request: where it goes (your ini only) + last "Pay via"
+         , "frost", "Off", "clarity", "Smoky", "party", "On"
+         , "weather", "On"                               ; call card weather chips (Open-Meteo + NWS alerts)
+         , "retrymins", "30"                           ; Unreachable note: "try again in N minutes"
+         , "lumpermail", "", "lumperpay", "EFS")        ; lumper request: where it goes (your ini only) + last "Pay via"
 SPEEDS := Map("Slow", [0.4, 2.5], "Normal", [0.25, 1.5], "Fast", [0.15, 1.0])   ; [short, load] seconds
 
+PARTY_OFF_DAY := ""                                   ; yyyyMMdd of the day you ended the Friday party
 LoadSettings() {
+    global PARTY_OFF_DAY
     for key, def in CFG.Clone()
         try CFG[key] := IniRead(INI_FILE, "settings", key, def)
+    try PARTY_OFF_DAY := IniRead(INI_FILE, "state", "partyoff", "")
     if (CFG["startup"] = "1" || CFG["startup"] = "0")             ; older settings file
         CFG["startup"] := (CFG["startup"] = "1") ? "On" : "Off"
     if FileExist(OLD_AUTOSTART_LNK) {                ; one-time move to the new shortcut name: new one first
@@ -2600,20 +2639,29 @@ MNU := {gui: "", bd: "", top: "", hov: Map(), fades: Map(), colNow: Map(), tabPo
        , crowd: "", disco: "", lampL: "", lampR: "", stars: []
        , fork: "", forkAt: 0, forkBase: 0, forkHonked: false, clicks: [], palBase: -1, palCtl: "", tileRects: [], tourMore: "", tourTpl: ""}
 
+MENU_OLD := ""
 ; Home tab tiles: id -> {name, wide, draw(g, list, x, y, w, h, c)}. TILE_ORDER = order in the picker.
-; Template A (the default layout): 4 small + 2 large + 2 wide = 16 cells = 4 full rows at 4 columns.
-; Template tiles (tpl_*) are not in TILE_ORDER: they come with a template.
-TILE_DEFAULT := "tpl_calls,tpl_pods,tpl_det,tpl_saved,tpl_week,tpl_month,tpl_saved7,tpl_det30"
-TILE_TEMPLATES := [{code: "A", name: "A · Numbers + 2 big lines", tiles: "tpl_calls,tpl_pods,tpl_det,tpl_saved,tpl_week,tpl_month,tpl_saved7,tpl_det30"}
-    , {code: "B", name: "B · One hero chart", tiles: "tpl_calls,tpl_pods,tpl_det,tpl_saved,tpl_hero,tpl_sv30,tpl_pc30"}
-    , {code: "C", name: "C · Numbers + lines + hours", tiles: "tpl_calls,tpl_pods,tpl_det,tpl_saved,tpl_week,tpl_month,hours,tpl_saved7"}
-    , {code: "D", name: "D · My day (pace, reach, mix)", tiles: "tpl_pace,tpl_reach,tpl_mix"}
-    , {code: "E", name: "E · My week (trend, hours, types)", tiles: "tpl_wow,hours,tpl_stack"}
-    , {code: "F", name: "F · Money & time", tiles: "tpl_cumdet,tpl_latedet,tpl_savedtot"}]
+; Templates: My day (the default), My week, Money & time. Codes D / E / F are kept as ids (old saved layouts).
+; The old A / B / C templates are gone, but their tpl_* tiles stay defined (not in TILE_ORDER) so a saved layout still shows them.
+TILE_DEFAULT := "tpl_pace,tpl_reach,tpl_mix,tpl_where,tpl_snzrep"
+; The removed A / B / C templates' tile lists: a saved layout equal to one of these counts as "a template" (never saved as My layout) and is rewritten to the default once.
+OLD_TEMPLATE_TILES := ["tpl_calls,tpl_pods,tpl_det,tpl_saved,tpl_week,tpl_month,tpl_saved7,tpl_det30"
+    , "tpl_calls,tpl_pods,tpl_det,tpl_saved,tpl_hero,tpl_sv30,tpl_pc30"
+    , "tpl_calls,tpl_pods,tpl_det,tpl_saved,tpl_week,tpl_month,hours,tpl_saved7"]
+; The D / E / F lists from before the bottom row of graphs: a saved layout equal to one of these still counts as "a template" in TemplateApply.
+PREV_TEMPLATE_TILES := ["tpl_pace,tpl_reach,tpl_mix", "tpl_wow,hours,tpl_stack", "tpl_cumdet,tpl_latedet,tpl_savedtot"]
+TILE_TEMPLATES := [{code: "D", name: "My day", tiles: "tpl_pace,tpl_reach,tpl_mix,tpl_where,tpl_snzrep"}
+    , {code: "E", name: "My week", tiles: "tpl_wow,hours,tpl_stack,tpl_wdavg,tpl_reach30"}
+    , {code: "F", name: "Money & time", tiles: "tpl_cumdet,tpl_latedet,tpl_savedtot,tpl_wkdet,tpl_savedby"}
+    ; G / H / I: 16 cells each (4 x 4), see the tile sizes in TplDef: l = 2x2, w = 2x1, s = 1x1.
+    , {code: "G", name: "Mission control", tiles: "tpl_hero7,tpl_reach,tpl_mix,tpl_pace,hours,tpl_mc_heat"}
+    , {code: "H", name: "Heat & rhythm", tiles: "tpl_rh_stack,hours,tpl_wdavg,tpl_rh_heat,tpl_snzrep,tpl_reach30,tpl_latewd"}
+    , {code: "I", name: "Scoreboard", tiles: "streak,bestday,bigdet,saved,tpl_sb_best,tpl_sb_pods,tpl_sb_det,tpl_savedby,tpl_savedtot"}]
 TILE_ORDER := ["calls", "pods", "replies", "detention", "saved", "bestday", "bigdet", "pallets", "sincelast", "streak", "achv"
              , "month", "week", "hours", "types", "nextach", "lineweek", "linemonth", "wkbytype"
-             , "tpl_calls", "tpl_pods", "tpl_det", "tpl_saved", "tpl_week", "tpl_month", "tpl_saved7", "tpl_det30", "tpl_hero", "tpl_sv30", "tpl_pc30"
-             , "tpl_pace", "tpl_reach", "tpl_mix", "tpl_wow", "tpl_stack", "tpl_cumdet", "tpl_latedet", "tpl_savedtot"]
+             , "tpl_pace", "tpl_reach", "tpl_mix", "tpl_wow", "tpl_stack", "tpl_cumdet", "tpl_latedet", "tpl_savedtot"
+             , "tpl_where", "tpl_snzrep", "tpl_podweek", "tpl_wdavg", "tpl_reach30", "tpl_vsbest", "tpl_wkdet", "tpl_savedby", "tpl_latewd"
+             , "tpl_hero7", "tpl_mc_heat", "tpl_rh_stack", "tpl_rh_heat", "tpl_sb_best", "tpl_sb_pods", "tpl_sb_det"]
 TILE_DEFS := Map("calls", {name: "Calls today", wide: false, draw: (g, l, x, y, w, h, c) => TileCount(g, l, x, y, w, h, c, Max(PeriodGet("today", "confirm"), 0), "call", false)}
     , "pods", {name: "PODs forwarded", wide: false, draw: (g, l, x, y, w, h, c) => TileCount(g, l, x, y, w, h, c, PeriodGet("today", "pod"), "pod", false)}
     , "replies", {name: "Replies", wide: false, draw: (g, l, x, y, w, h, c) => TileCount(g, l, x, y, w, h, c, IniNum(c.daily, FormatTime(, "yyyyMMdd") "_reply"), "reply", false)}
@@ -2651,7 +2699,23 @@ TILE_DEFS := Map("calls", {name: "Calls today", wide: false, draw: (g, l, x, y, 
     , "tpl_stack", TplDef("tpl_stack", "Last 7 days by type", "w")
     , "tpl_cumdet", TplDef("tpl_cumdet", "Detention $ this month", "l")
     , "tpl_latedet", TplDef("tpl_latedet", "Late drivers vs detention · 30 days", "w")
-    , "tpl_savedtot", TplDef("tpl_savedtot", "Time saved · 30 days", "w"))
+    , "tpl_savedtot", TplDef("tpl_savedtot", "Time saved · 30 days", "w")
+    , "tpl_where", TplDef("tpl_where", "Where did my day go?", "w")
+    , "tpl_snzrep", TplDef("tpl_snzrep", "Am I snoozing or replying?", "w")
+    , "tpl_podweek", TplDef("tpl_podweek", "How many PODs this week?", "w")
+    , "tpl_wdavg", TplDef("tpl_wdavg", "Which weekday is my busiest?", "w")
+    , "tpl_reach30", TplDef("tpl_reach30", "Are drivers picking up? (30 days)", "w")
+    , "tpl_vsbest", TplDef("tpl_vsbest", "Am I beating my best week?", "w")
+    , "tpl_wkdet", TplDef("tpl_wkdet", "What did detention add up to each week?", "w")
+    , "tpl_savedby", TplDef("tpl_savedby", "Which hotkeys save me the most time?", "w")
+    , "tpl_latewd", TplDef("tpl_latewd", "Which weekday are drivers late?", "w")
+    , "tpl_hero7", TplDef("tpl_hero7", "How busy has my week been?", "l")
+    , "tpl_mc_heat", TplDef("tpl_mc_heat", "Which days were heavy, by type?", "w")
+    , "tpl_rh_stack", TplDef("tpl_rh_stack", "What filled my last 30 days?", "l")
+    , "tpl_rh_heat", TplDef("tpl_rh_heat", "When was each kind of work heaviest?", "w")
+    , "tpl_sb_best", TplDef("tpl_sb_best", "Am I ahead of my best week?", "l")
+    , "tpl_sb_pods", TplDef("tpl_sb_pods", "Are the PODs adding up this month?", "w")
+    , "tpl_sb_det", TplDef("tpl_sb_det", "How much detention has stacked up?", "w"))
 TplDef(id, name, size) {
     return {name: name, wide: (size = "w"), size: size, draw: (g, l, x, y, w, h, c) => TileChartDraw(g, l, x, y, w, h, c, id)}
 }
@@ -2682,6 +2746,22 @@ TplPreset("tpl_stack", "stack", "c:rep,c:pod,c:req,c:snz,c:typ", "7", ["4FA3FF",
 TplPreset("tpl_cumdet", "area", "cum:c:money", "m", ["gold"])
 TplPreset("tpl_latedet", "bar", "k:late,k:detention", "30", ["FF5A5F", "gold"])
 TplPreset("tpl_savedtot", "total", "c:s", "30", ["good"])
+TplPreset("tpl_where", "stack", "c:rep,c:pod,c:req,c:snz,c:typ", "1", ["4FA3FF", "good", "B07CFF", "FF7EB6", "F2F2F2"])
+TplPreset("tpl_snzrep", "multi", "c:snz,c:rep", "7", ["FF7EB6", "4FA3FF"])
+TplPreset("tpl_podweek", "total", "c:pod", "7", ["good"])
+TplPreset("tpl_wdavg", "line", "x:wdavg", "7", ["accent"])
+TplPreset("tpl_reach30", "line", "x:reach", "30", ["good"])
+TplPreset("tpl_vsbest", "wow", "cum:c:all", "7", ["accent"])
+TplPreset("tpl_wkdet", "col", "c:money", "all", ["gold"])
+TplPreset("tpl_savedby", "bar", "x:savedby", "30", ["good"])
+TplPreset("tpl_latewd", "bar", "k:late", "30", ["FF5A5F"])
+TplPreset("tpl_hero7", "total", "c:all", "7", ["accent"])
+TplPreset("tpl_mc_heat", "heat", "c:rep,c:pod,c:req,c:snz,c:typ", "7", ["4FA3FF", "good", "B07CFF", "FF7EB6", "2EC4B6"])
+TplPreset("tpl_rh_stack", "stack", "c:rep,c:pod,c:req,c:snz,c:typ", "30", ["4FA3FF", "good", "B07CFF", "FF7EB6", "2EC4B6"])
+TplPreset("tpl_rh_heat", "heat", "c:rep,c:pod,c:req,c:snz,c:typ", "all", ["4FA3FF", "good", "B07CFF", "FF7EB6", "2EC4B6"])
+TplPreset("tpl_sb_best", "wow", "cum:c:all", "7", ["good"])
+TplPreset("tpl_sb_pods", "area", "cum:c:pod", "m", ["good"])
+TplPreset("tpl_sb_det", "area", "cum:c:money", "m", ["gold"])
 TplPreset(id, typ, mets, rng, cols) {
     TILE_PRESETS["type_" id] := typ, TILE_PRESETS["metrics_" id] := mets, TILE_PRESETS["range_" id] := rng
     for i, m in StrSplit(mets, ",")
@@ -2874,6 +2954,19 @@ MenuMaximize() {
     SetTimer(() => ShowMenu(true), -30)       ; rebuild after this click is done (the button gets destroyed)
 }
 
+MenuOldKill() {
+    global MENU_OLD
+    old := MENU_OLD
+    MENU_OLD := ""
+    if !IsObject(old)
+        return
+    if IsObject(old[1])
+        try GlassStop(old[1].Hwnd)
+    for i in [3, 2, 1]                                ; panel, scroll panel, window
+        if IsObject(old[i])
+            try old[i].Destroy()
+}
+
 MenuToTray() {
     HideMenu()
     try TrayTip("Double-click the tray icon to open the menu again.", "Haulkey is still running", "Iconi Mute")
@@ -2890,7 +2983,12 @@ MenuClockTick() {
         SetTimer(MenuClockTick, 0)
 }
 
-HideMenu() {
+; keep = a rebuild: the old window stays on screen (put in MENU_OLD, declared up in the auto-execute part)
+; until the new one is shown, then MenuOldKill removes it.
+HideMenu(keep := false) {
+    global MENU_OLD
+    if !keep
+        MenuOldKill()
     SetTimer(YardArrive, 0)
     SetTimer(YardTick, 0)
     SetTimer(PalTick, 0)
@@ -2901,15 +2999,21 @@ HideMenu() {
     ToolTip()
     SetTimer(MenuIntroTick, 0)
     SetTimer(ForkTick, 0)
-    if IsObject(MNU.gui)                              ; the glass picture goes first (it belongs to the window)
-        GlassStop(MNU.gui.Hwnd)
-    for x in [MNU.cg, MNU.vp]                         ; the scroll panel first, then the window
-        if IsObject(x)
-            try x.Destroy()
-    MNU.cg := "", MNU.vp := ""
-    if IsObject(MNU.gui)
-        MNU.gui.Destroy()
-    MNU.gui := ""
+    if keep {                                         ; rebuild: the old window goes only after the new one is up
+        MenuOldKill()                                 ; (a leftover from an earlier failed rebuild)
+        MENU_OLD := [MNU.gui, MNU.vp, MNU.cg]
+        MNU.cg := "", MNU.vp := "", MNU.gui := ""
+    } else {
+        if IsObject(MNU.gui)                          ; the glass picture goes first (it belongs to the window)
+            GlassStop(MNU.gui.Hwnd)
+        for x in [MNU.cg, MNU.vp]                     ; the scroll panel first, then the window
+            if IsObject(x)
+                try x.Destroy()
+        MNU.cg := "", MNU.vp := ""
+        if IsObject(MNU.gui)
+            MNU.gui.Destroy()
+        MNU.gui := ""
+    }
     if IsObject(MNU.top)
         try MNU.top.Destroy()
     MNU.top := ""
@@ -2933,6 +3037,7 @@ ShowMenu(keepSecret := false) {
     catch as err {
         Log("menu error: " err.Message " (line " err.Line ")")
         try TrayTip("The menu hit an error (line " err.Line "): " err.Message, "Haulkey", "Iconx Mute")
+        try MenuOldKill()                                ; a half-built rebuild must not leave the old window orphaned
     }
     Critical("Off")
     building := false
@@ -2940,14 +3045,16 @@ ShowMenu(keepSecret := false) {
 
 ShowMenuBody(keepSecret) {
     secret := keepSecret && MNU.secret
+    keepPos := false
     if IsObject(MNU.gui) && !MNU.max                     ; remember which screen it was on
         try {
             WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " MNU.gui.Hwnd)
             MNU.mon := ScreenAt(wx + ww // 2, wy + 20)
+            keepPos := true                              ; a rebuild opens at exactly the same spot
         }
     keepCustom := IsObject(MNU.gui) && MNU.custom         ; a rebuild keeps customize mode
     wasOpen := IsObject(MNU.gui)
-    HideMenu()
+    HideMenu(wasOpen)                                     ; rebuild: the old window stays up until the new one is ready
     if !wasOpen {                                         ; a fresh open (not a rebuild): remember the pallet count for "Unloaded since last time"
         PalOpenMark()
         SetTimer(RecapCheck, -1500)                       ; first menu open of the day / week: recap card (once per day / week)
@@ -2955,8 +3062,7 @@ ShowMenuBody(keepSecret) {
     MNU.secret := secret
     MNU.custom := keepCustom
     work := (CFG["workmode"] = "On")                      ; work mode: no scene, no animations
-    partyOff := MNU.HasProp("partyOffDay") && MNU.partyOffDay = FormatTime(ZoneNow("CT"), "yyyyMMdd")   ; you ended it today
-    party := !work && ((PartyNow() && !partyOff) || MNU.secret)
+    party := !work && (PartyNow() || MNU.secret)          ; PartyNow: setting On, not ended today, not work mode
     if IsObject(MNU.mon)                                 ; the screen the menu was on / dragged to
         l := MNU.mon[1], t := MNU.mon[2], r := MNU.mon[3], b := MNU.mon[4]
     else
@@ -2994,6 +3100,10 @@ ShowMenuBody(keepSecret) {
     wm.OnEvent("Click", (*) => (SaveSetting("workmode", work ? "Off" : "On"), SetTimer(() => ShowMenu(true), -30)))
     g.SetFont("s10 w600", "Segoe UI")
     MNU.status := g.AddText("x142 y46 w120 +0x80", "")
+    g.SetFont("s9 w600", "Segoe UI")
+    MNU.endBtn := g.AddText("x270 y42 w110 h24 Center +0x200 Hidden Background" UI_PANEL " c" UI_TEXT, "🎉 End party")   ; shown while the party is on
+    MNU.endBtn.OnEvent("Click", (*) => PartyEnd())
+    g.SetFont("s10 w600", "Segoe UI")
     ; US clocks across the top, west to east
     MNU.clockCtl := Map()
     cx0 := 270, cx1 := W - 4 * 46 - 16, cwid := (cx1 - cx0) // 4
@@ -3149,18 +3259,32 @@ ShowMenuBody(keepSecret) {
     MNU.grip := g.AddText("x" (W - 30) " y" (H - foot) " w28 h" foot " Center +0x200 +0x100" (MNU.max ? "" : " Background" UI_PANEL), MNU.max ? "" : "◢")   ; 0x100 = clickable; a visible chip in the accent colour
     MNU.sbar := g.AddText("x" (W - 5) " y" Yh " w3 h10 Background" UI_BAR " Hidden")   ; scroll position
     sw := Round(W * A_ScreenDPI / 96), sh := Round(H * A_ScreenDPI / 96)
+    ; Everything is laid out while the window is still hidden (tab visibility, scroll, panels),
+    ; then it appears in one step. On a rebuild it opens exactly over the old window, which goes after.
+    vp.Show("x0 y" Round(Yh * A_ScreenDPI / 96) " w" W " h" MNU.viewH " NA Hide")
+    cg.Show("x0 y0 w" W " h" contentH " NA Hide")
+    MenuShowTab(MNU.tab)
+    if wasOpen && !work {                                      ; rebuild: no intro, the truck is already parked
+        MNU.x := MNU.parkX, MNU.arrivedAt := A_TickCount - 100000, MNU.t0 := A_TickCount
+        try MNU.truck.Move(MNU.parkX, ground - (party ? 32 : 24), 48, party ? 32 : 24)
+        try PicSwap(MNU.house, party ? "warehouse_lit_n" : "warehouse_lit", 44, 30)
+    }
     if MNU.max
         g.Show("x" l " y" t " w" W " h" H)
+    else if keepPos
+        g.Show("x" Max(l, Min(wx, r - sw)) " y" Max(t, Min(wy, b - sh)) " w" W " h" H)
     else
         g.Show("x" (l + (r - l - sw) // 2) " y" Max(t, t + (b - t - sh) // 2) " w" W " h" H)
-    vp.Show("x0 y" Round(Yh * A_ScreenDPI / 96) " w" W " h" MNU.viewH " NA")
-    cg.Show("x0 y0 w" W " h" contentH " NA")
-    MenuShowTab(MNU.tab)
+    vp.Show("NA")
+    cg.Show("NA")
+    DllCall("RedrawWindow", "Ptr", g.Hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x185)   ; paint it fully, then drop the old one
+    MenuOldKill()
     WinRedraw(g.Hwnd)
     if THEME_GLASS
         GlassApply(g.Hwnd)                                     ; glass: what's behind shows through
 
-    MNU.x := W, MNU.arrivedAt := 0, MNU.t0 := A_TickCount
+    if !(wasOpen && !work)
+        MNU.x := W, MNU.arrivedAt := 0, MNU.t0 := A_TickCount
     if !work
         SetTimer(MenuIntroTick, 25)
 }
@@ -3336,7 +3460,7 @@ MenuHomeTab(g, x, y0, w) {
             TileBgPic(g, list, tx, ty, tww, th)
             g.SetFont("s10 w400 c" UI_DIM, "Segoe UI")
             add := g.AddText("x" (tx + 6) " y" (ty + 6) " w" (tww - 12) " h" (th - 12) " Center +0x200 +0x100 Background" UI_PANEL, "+  Add tile")
-            add.OnEvent("Click", (*) => SetTimer(() => TilePicker("add", 0), -10))
+            add.OnEvent("Click", (*) => SetTimer(() => TileAddMenu(), -10))
             list.Push(add)
         } else {
             TileBgPic(g, list, tx, ty, tww, th)
@@ -3846,8 +3970,11 @@ HkWheel(key, *) {
 ; template copies the current [home] into [mylayout] first (unless it already is a template).
 TemplatesMenu() {
     cur := StrJoin(TilesGet(), ","), items := []
-    for t in TILE_TEMPLATES
+    for t in TILE_TEMPLATES {
+        if (A_Index = 4)
+            items.Push({sep: true})                    ; the first three, then the picture-heavy ones
         items.Push({t: t.name, fn: TemplateFn(t.code), chk: (t.tiles = cur)})
+    }
     items.Push({sep: true})
     mine := ""
     try mine := IniRead(INI_FILE, "mylayout", "tiles", "")
@@ -3870,6 +3997,12 @@ TemplateApply(code) {
     isTpl := false
     for t in TILE_TEMPLATES
         if (t.tiles = cur)
+            isTpl := true
+    for old in OLD_TEMPLATE_TILES
+        if (old = cur)
+            isTpl := true
+    for old in PREV_TEMPLATE_TILES
+        if (old = cur)
             isTpl := true
     if !isTpl
         MyLayoutSave()
@@ -4021,10 +4154,11 @@ TileColor(id, metric, n := 1) {                        ; n = position, only pick
 }
 TileMetricToggle(id, metric) {
     cur := TileMetrics(id), out := [], had := false
+    special := (m) => (m = "x:wdavg" || m = "x:savedby")     ; these two have their own points: never mixed with other metrics
     for v in cur {
         if (v = metric)
             had := true
-        else
+        else if !(special(v) || special(metric))
             out.Push(v)
     }
     if !had
@@ -4042,6 +4176,10 @@ TileMetricName(metric) {
         return "Reach rate (%)"
     if (metric = "x:otherrep")
         return "Other replies"
+    if (metric = "x:wdavg")
+        return "Actions per weekday (avg)"
+    if (metric = "x:savedby")
+        return "Time saved per hotkey"
     kind := SubStr(metric, 1, 1), key := SubStr(metric, 3)
     if (kind = "c") {
         for p in TILE_CATS
@@ -4090,6 +4228,14 @@ TileMetricSeries(metric, range := "7", daily := "") {
             a[i] := Max(0, v - b[i])
         return a
     }
+    if (metric = "x:wdavg")                            ; Mon-Fri: actions per weekday, averaged over the last 4 weeks
+        return WeekdayStats("c:all", 28, daily, true)
+    if (metric = "x:savedby") {                        ; seconds saved per hotkey (top 6), biggest first
+        out := []
+        for r in SavedByData(range, daily)
+            out.Push(r.v)
+        return out
+    }
     if (range = "m")                                   ; this month so far
         range := Integer(A_DD)
     n := (range = "all") ? 35 : Max(1, Integer(range)), out := []
@@ -4118,6 +4264,60 @@ ReachDay(daily, day) {
     return (ok + na > 0) ? Round(100 * ok / (ok + na)) : -1
 }
 
+; Mon-Fri values of a metric over the last `days` days: per-weekday sums, or (avg) the average of the
+; days that had any data. Returns 5 numbers (Mon..Fri).
+WeekdayStats(metric, days, daily, avg := false) {
+    sr := TileMetricSeries(metric, days, daily), sum := [0, 0, 0, 0, 0], cnt := [0, 0, 0, 0, 0]
+    for i, v in sr {
+        idx := Mod(Integer(FormatTime(DateAdd(A_Now, i - days, "Days"), "WDay")) + 5, 7) + 1     ; Mon = 1 ... Sun = 7
+        if (idx > 5)
+            continue
+        sum[idx] += v, cnt[idx] += (v > 0) ? 1 : 0
+    }
+    if avg
+        for i, v in sum
+            sum[i] := cnt[i] ? Round(v / cnt[i]) : 0
+    return sum
+}
+
+; Calendar-week sums of a metric: the last 5 weeks (4 before this one, then this week so far), oldest first.
+; Returns {vals, xl}: xl = the Monday of each week as M/d, "This wk" for the current one.
+WeekSums(metric, daily) {
+    sr := TileMetricSeries(metric, 35, daily), sinceMon := Mod(Integer(A_WDay) + 5, 7)
+    vals := [], xl := []
+    Loop 5 {
+        wk := 5 - A_Index, s := 0                      ; 4 = oldest ... 0 = this week
+        Loop 7 {
+            d := sinceMon + 7 * wk - (A_Index - 1)     ; days ago
+            if (d >= 0 && d <= 34)
+                s += sr[35 - d]
+        }
+        vals.Push(s), xl.Push(wk = 0 ? "This wk" : FormatTime(DateAdd(A_Now, -(sinceMon + 7 * wk), "Days"), "M/d"))
+    }
+    return {vals: vals, xl: xl}
+}
+
+; Seconds saved per hotkey over the range (count x SAVE_SECONDS), top 6, biggest first: [{key, v}].
+SavedByData(rng, daily) {
+    rng := String(rng), n := (rng = "all") ? 35 : (rng = "m") ? Integer(A_DD) : Integer(rng)
+    rows := [], out := []
+    for key, secs in SAVE_SECONDS {
+        cnt := 0
+        Loop n
+            cnt += IniNum(daily, FormatTime(DateAdd(A_Now, A_Index - n, "Days"), "yyyyMMdd") "_k_" key)
+        if (cnt > 0)
+            rows.Push({key: key, v: cnt * secs})
+    }
+    Loop Min(6, rows.Length) {
+        bi := 1
+        for i, r in rows
+            if (r.v > rows[bi].v)
+                bi := i
+        out.Push(rows.RemoveAt(bi))
+    }
+    return out
+}
+
 ; One tile's menu (right-click or the "•••" button).
 TileMenu(id) {
     m := [], cur := TileSizeGet(id)                    ; (themed pop-up: HkMenu; same entries as the old Menu())
@@ -4138,6 +4338,8 @@ TileMenu(id) {
         rt.Push({t: p[2], fn: TileMetricFn(id, "cum:c:" p[1]), chk: has.Has("cum:c:" p[1])})
     mm.Push({t: "Running total of…", sub: rt})
     mm.Push({t: "Reach rate (%)", fn: TileMetricFn(id, "x:reach"), chk: has.Has("x:reach")})
+    mm.Push({t: "Actions per weekday (avg)", fn: TileMetricFn(id, "x:wdavg"), chk: has.Has("x:wdavg")})
+    mm.Push({t: "Time saved per hotkey", fn: TileMetricFn(id, "x:savedby"), chk: has.Has("x:savedby")})
     keys := DailyKeyList(), seen := Map()              ; keys with data, plus chosen ones whose data was pruned
     for k in keys
         seen["k:" k] := true
@@ -4371,6 +4573,15 @@ TilesGet() {
         if (tid != "" && TILE_DEFS.Has(tid) && !seen.Has(tid))
             arr.Push(tid), seen[tid] := true
     }
+    if arr.Length {                                    ; a saved layout that is exactly a removed A / B / C template: switch to the default once
+        joined := StrJoin(arr, ",")
+        for old in OLD_TEMPLATE_TILES
+            if (old = joined) {
+                arr := []
+                try IniWrite(TILE_DEFAULT, INI_FILE, "home", "tiles")
+                break
+            }
+    }
     if !arr.Length
         for tid in StrSplit(TILE_DEFAULT, ",")
             arr.Push(tid)
@@ -4475,6 +4686,28 @@ TilePicker(mode, idx) {
     pg.Show("x" (mx + (mw - pw) // 2) " y" Max(0, my + (mh - ph) // 2))
     MNU.picker := pg
     try GlassPopup(pg)
+}
+
+; "+ Add tile": a themed menu, submenus by size (Small / Wide / Tall / Large / Full width), only tiles not shown yet.
+TileAddMenu() {
+    if !IsObject(MNU.gui)
+        return
+    ClosePicker()
+    shown := Map()
+    for tid in TilesGet()
+        shown[tid] := true
+    items := []
+    for code in ["s", "w", "t", "l", "x"] {
+        sub := []
+        for tid in TILE_ORDER
+            if (!shown.Has(tid) && TileSizeGet(tid) = code)
+                sub.Push({t: TILE_DEFS[tid].name, fn: TileChooseFn("add", 0, tid)})
+        if sub.Length
+            items.Push({t: TILE_SIZES[code].name, sub: sub})
+    }
+    if !items.Length
+        items.Push({t: "Every tile is already on the dashboard", dis: true})
+    HkMenu(items)
 }
 
 TileChoose(mode, idx, id) {
@@ -4639,16 +4872,19 @@ MenuSettingsTab(g, colR, top, W) {
     groups := [["TECHNICAL", [["speed", "Speed", ["Slow", "Normal", "Fast"], ""]
                             , ["snooze", "Snooze countdown", ["1", "1.2", "2"], " s"]
                             , ["placement", "Placement check", ["On", "Off"], ""]
+                            , ["weather", "Call card weather", ["On", "Off"], ""]
                             , ["browser", "Browser", ["Edge", "Chrome", "Both"], ""]
                             , ["typedwhere", "Typed words work in", ["Front", "All apps"], ""]
                             , ["autostart", "Start with Windows", ["On", "Off"], ""]
-                            , ["startup", "Show menu on startup", ["On", "Off"], ""]]]
+                            , ["startup", "Show menu on startup", ["On", "Off"], ""]
+                            , ["retrymins", "Unreachable: try again in", ["15", "30", "45", "60"], " min"]]]
              , ["LOOK", THEME_GLASS ? lookGlass
                     : [["mode", "Mode", ["Dark", "Light"], ""]
                      , ["style", "Style", ["Classic", "Echo", "Glass"], ""]
                      , ["accent", "Color", ACCENT_LIST, ""]]]
              , ["FUN", [["anim", "Animations", ["On", "Off"], ""]
-                      , ["recap", "Recap cards", ["Daily", "Weekly", "Off"], ""]]]   ; Daily = daily + weekly
+                      , ["party", "Friday party", ["On", "Off"], ""]
+                      , ["recap","Recap cards", ["Daily", "Weekly", "Off"], ""]]]   ; Daily = daily + weekly
              , ["ACHIEVEMENTS", [["popups", "Unlock pop-ups", ["On", "Off"], ""]
                                , ["sound", "Horn sound", ["On", "Off"], ""]]]]
     for grp in groups {
@@ -4771,10 +5007,17 @@ MenuChoose(key, value) {
         m := key = "mode" ? value : CFG["mode"], st := key = "style" ? value : CFG["style"]
         key := "theme", value := ThemeName(m, st)
     }
+    if (key = "party" && value = "On") {              ; turning it back on also clears "ended for today"
+        global PARTY_OFF_DAY
+        PARTY_OFF_DAY := ""
+        try IniWrite("", INI_FILE, "state", "partyoff")
+    }
     SaveSetting(key, value)
+    if ((key = "theme" && value != "Glass" && value != "Glass light") || (key = "clarity" && value = "Simple" && CFG["wallfile"] = ""))
+        GlassSrcFree()                                ; glass is off: let go of the cached picture
     if (key = "wall")
-        GlassRefreshAll()                             ; open glass windows pick up the change
-    if (key = "theme" || key = "accent" || key = "clarity") {
+        GlassRefreshAll()                            ; open glass windows pick up the change
+    if (key = "theme" || key = "accent" || key = "clarity" || key = "party") {
         MNU.tab := "set"
         SetTimer(() => ShowMenu(true), -30)   ; rebuild after this click is done
         return
@@ -5187,9 +5430,12 @@ YardTickBody() {
 PartyEnd() {
     if !IsObject(MNU.gui) || !MNU.party
         return
+    global PARTY_OFF_DAY
     MNU.clicks := []
-    if !MNU.secret
-        MNU.partyOffDay := FormatTime(ZoneNow("CT"), "yyyyMMdd")
+    if !MNU.secret {                               ; a real Friday party: off for the rest of today (menu, truck bar, snooze card), also after a restart
+        PARTY_OFF_DAY := FormatTime(ZoneNow("CT"), "yyyyMMdd")
+        try IniWrite(PARTY_OFF_DAY, INI_FILE, "state", "partyoff")
+    }
     MNU.secret := false
     SetTimer(() => ShowMenu(true), -30)
 }
@@ -5200,6 +5446,7 @@ MenuPartyOn(replay := true) {
     MNU.party := true
     if MNU.secret                                  ; the secret party lasts a minute
         SetTimer(() => (MNU.secret ? PartyEnd() : 0), -60000)
+    try MNU.endBtn.Visible := true                 ; visible way out
     try {                                          ; tell how to get out
         MNU.knock.Value := "knock 3× on the warehouse to end the party"
         MNU.knock.Move(, , 260)
@@ -5266,6 +5513,9 @@ MenuDrag(wParam, lParam, msg, hwnd) {
 ; Nothing is repainted while it moves, so it stays smooth and can't break.
 GlassDrag(hwnd) {
     G := GLW[hwnd]
+    Loop 40                                               ; let a picture in progress finish first
+        if G.busy
+            Sleep(10)
     G.moving := true
     mx0 := CursorX(), my0 := CursorY(), lastX := mx0, lastY := my0
     WinGetPos(&wx, &wy, , , "ahk_id " hwnd)
@@ -5796,12 +6046,14 @@ RecapWeekly(force := false) {
     Log("recap: shown")
     return true
 }
-RecapCardUp(*) => IsObject(RECAP.wgui) || IsObject(RECAP.dgui)
+RecapCardUp(*) => IsObject(RECAP.wgui) || IsObject(RECAP.dgui) || IsObject(HOL.gui)   ; (holiday card shares this Esc)
 RecapEscape() {
     if IsObject(RECAP.wgui)
         SetTimer(() => RecapWeeklyDone("Esc hotkey"), -10)
     if IsObject(RECAP.dgui)
         SetTimer(() => RecapDailyClose("Esc hotkey"), -10)
+    if IsObject(HOL.gui)
+        SetTimer(HolClose, -10)
 }
 ; Every way of closing the weekly card ends here.
 RecapWeeklyDone(how := "?") {
@@ -5961,6 +6213,181 @@ RecapDailyTick() {
     RECAP.left -= 250
     if (RECAP.left <= 0)
         RecapDailyClose()
+}
+
+; =====================================================================
+;  HOLIDAYS: major US holidays, computed locally (no web).
+;  Call card line (day of / day after) + a small corner heads-up in the 3 workdays before.
+;  "Don't show again" is stored per year: [holidays] <year>_<id>=1
+; =====================================================================
+HOL := {gui: "", chkCtl: "", chk: 0, x: 0, left: 0, tries: 0, key: "", name: "", on: false}
+OnMessage(0x202, HolClick)
+
+HolNth(y, m, wd, n) {                                     ; n-th weekday (1 = Sunday) of a month
+    d := Format("{:04}{:02}01", y, m)
+    while (FormatTime(d, "WDay") != wd)
+        d := DateAdd(d, 1, "Days")
+    return SubStr(DateAdd(d, (n - 1) * 7, "Days"), 1, 8)
+}
+HolidayList(y) {
+    mem := y "0531"
+    while (FormatTime(mem, "WDay") != 2)                  ; last Monday of May
+        mem := SubStr(DateAdd(mem, -1, "Days"), 1, 8)
+    return [{id: "ny", name: "New Year's Day", icon: "🥳", date: y "0101"}
+          , {id: "mem", name: "Memorial Day", icon: "🎖", date: mem}
+          , {id: "jul4", name: "Independence Day", icon: "🎆", date: y "0704"}
+          , {id: "labor", name: "Labor Day", icon: "🛠", date: HolNth(y, 9, 2, 1)}
+          , {id: "thx", name: "Thanksgiving", icon: "🦃", date: HolNth(y, 11, 5, 4)}
+          , {id: "xmas", name: "Christmas", icon: "🎄", date: y "1225"}]
+}
+HolidayOff(h) {
+    try return IniRead(INI_FILE, "holidays", SubStr(h.date, 1, 4) "_" h.id, "") = "1"
+    return false
+}
+
+; call card: lines like "🦃 Thanksgiving Thu: shipper/receiver may be closed" (pickup / delivery on the day or the day after)
+HolidayCardLines(d) {
+    found := Map(), order := []
+    for r in [["shipper", d.pickup], ["receiver", d.drop]] {
+        info := ""
+        try info := ApptInfo(r[2].when, r[2].city)
+        if !IsObject(info)
+            continue
+        for h in HolidayList(Integer(SubStr(info.date, 1, 4))) {
+            after := (info.date = SubStr(DateAdd(h.date, 1, "Days"), 1, 8))
+            if !(info.date = h.date || after) || HolidayOff(h)
+                continue
+            if !found.Has(h.id) {
+                found[h.id] := {h: h, after: after, roles: r[1]}
+                order.Push(h.id)
+            } else
+                found[h.id].roles .= "/" r[1]
+        }
+    }
+    out := []
+    for id in order {
+        f := found[id]
+        out.Push(f.h.icon " " (f.after ? "Day after " f.h.name : f.h.name " " FormatTime(f.h.date "000000", "ddd")) ": " f.roles " may be closed")
+    }
+    return out
+}
+
+; the next holiday that is at most 3 workdays away (today counts), not switched off, or ""
+HolidayNext() {
+    today := FormatTime(A_Now, "yyyyMMdd"), yr := Integer(SubStr(today, 1, 4))
+    for y in [yr, yr + 1]
+        for h in HolidayList(y) {
+            if (h.date <= today || HolidayOff(h))
+                continue
+            n := DateDiff(h.date, today, "Days")
+            if (n > 6)
+                continue
+            cnt := 0
+            Loop n
+                if !(FormatTime(DateAdd(today, A_Index - 1, "Days"), "WDay") = 1 || FormatTime(DateAdd(today, A_Index - 1, "Days"), "WDay") = 7)
+                    cnt += 1
+            if (cnt <= 3)
+                return h
+        }
+    return ""
+}
+
+; Once per workday. Waits while a call card / box / MsgBox / recap card is open.
+HolidayCheck(retry := false) {
+    try {
+        toured := IniRead(INI_FILE, "runtime", "toured", 0)
+        if (toured != 1 || TOUR.on || A_WDay = 1 || A_WDay = 7)
+            return
+        today := FormatTime(A_Now, "yyyyMMdd")
+        if (IniRead(INI_FILE, "runtime", "holiday_day", "") = today)
+            return
+        h := HolidayNext()
+        if !IsObject(h)
+            return
+        if !retry
+            HOL.tries := 0
+        if (MODAL_N > 0 || IsObject(RECAP.wgui) || IsObject(RECAP.dgui) || WinExist("ahk_class #32770 ahk_pid " ProcessExist())) {
+            if (HOL.tries < 6) {
+                HOL.tries += 1
+                SetTimer(() => HolidayCheck(true), -30000)
+            }
+            return
+        }
+        IniWrite(today, INI_FILE, "runtime", "holiday_day")
+        HolidayCard(h)
+    }
+}
+
+HolidayCard(h) {
+    HolClose()
+    W := 340, X := 16, H := 118
+    g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")   ; never takes focus
+    HOL.gui := g, HOL.key := SubStr(h.date, 1, 4) "_" h.id, HOL.name := h.name, HOL.on := false, HOL.left := 20000
+    g.BackColor := UI_BG
+    g.MarginX := 0, g.MarginY := 0
+    g.AddText("x0 y0 w" W " h4 Background" UI_ACCENT)
+    g.SetFont("s8 w700 c" UI_ACCENT, "Segoe UI")
+    g.AddText("x" X " y12 w200", h.icon "  HOLIDAY HEADS-UP")
+    g.SetFont("s9 w400 c" UI_TEXT, "Segoe UI")
+    g.AddText("x" X " y34 w" (W - 2 * X) " h44", h.name " is " FormatTime(h.date "000000", "ddd MMM d") " · shippers and receivers may be closed, check appointments.")
+    g.SetFont("s9 w600 c" UI_DIM, "Segoe UI")
+    HOL.chkCtl := g.AddText("x" X " y84 w" (W - 2 * X) " h24 +0x200 +0x100", "☐ Don't show again for " h.name)
+    HOL.chk := HOL.chkCtl.Hwnd
+    g.SetFont("s10 w700 c" UI_DIM, "Segoe UI")
+    HOL.x := g.AddText("x" (W - 32) " y6 w26 h24 Center +0x200 +0x100", "✕").Hwnd
+    Rounded(g.Hwnd)
+    FrontScreen(&l, &t, &r, &bt)
+    sw := Round(W * A_ScreenDPI / 96), sh := Round(H * A_ScreenDPI / 96), pad := Round(16 * A_ScreenDPI / 96)
+    g.Show("NA x" (r - sw - pad) " y" (bt - sh - pad) " w" W " h" H)
+    try {
+        HotIf(RecapCardUp)                               ; one Esc handler (RecapEscape) closes whichever card is up
+        Hotkey("~Escape", (*) => RecapEscape(), "On")
+    }
+    HotIf()
+    SetTimer(HolTick, 250)
+    Log("holiday: card shown (" h.id ")")
+}
+HolClose() {
+    SetTimer(HolTick, 0)
+    if IsObject(HOL.gui)
+        try HOL.gui.Destroy()
+    HOL.gui := ""
+}
+HolToggle() {
+    HOL.on := !HOL.on
+    try {
+        if HOL.on
+            IniWrite(1, INI_FILE, "holidays", HOL.key)
+        else
+            IniDelete(INI_FILE, "holidays", HOL.key)
+        HOL.chkCtl.Value := (HOL.on ? "☑" : "☐") " Don't show again for " HOL.name
+    }
+}
+HolClick(wParam, lParam, msg, hwnd) {
+    try {
+        if !IsObject(HOL.gui)
+            return
+        if (DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr") != HOL.gui.Hwnd)
+            return
+        if (hwnd = HOL.x)
+            SetTimer(HolClose, -10)
+        else if (hwnd = HOL.chk)
+            SetTimer(HolToggle, -10)
+    }
+}
+; closes after 20 s; stands still while the mouse is over the card
+HolTick() {
+    try {
+        if !WinExist("ahk_id " HOL.gui.Hwnd)
+            return HolClose()
+        MouseGetPos(, , &win)
+        if (win = HOL.gui.Hwnd)
+            return
+    } catch
+        return HolClose()
+    HOL.left -= 250
+    if (HOL.left <= 0)
+        HolClose()
 }
 
 ; Rough seconds each action saves you compared to doing it by hand.
@@ -6302,6 +6729,8 @@ TileFmt(metric, v) {
         metric := SubStr(metric, 5)
     if (metric = "x:reach")
         return Round(v) "%"
+    if (metric = "x:savedby")
+        return SavedText(v)
     if (SubStr(metric, 1, 2) = "c:") {
         if (SubStr(metric, 3) = "money")
             return "$" Money(v)
@@ -6317,6 +6746,8 @@ TileUnit(metric) {
         metric := SubStr(metric, 5)
     if (metric = "x:reach")
         return "%"
+    if (metric = "x:savedby")
+        return "s"
     k :=(SubStr(metric, 1, 2) = "c:") ? SubStr(metric, 3) : ""
     return (k = "s") ? "s" : (k = "money") ? "$" : "n"
 }
@@ -6331,6 +6762,8 @@ TileChartDraw(g, list, x, y, w, h, c, id) {
         TileSub(g, list, x + 10, y + 40, w - 20, "Pick a metric (•••)")
         return
     }
+    if (id = "tpl_wkdet" || id = "tpl_latewd" || mets[1] = "x:wdavg" || mets[1] = "x:savedby")
+        return TileOwnDraw(g, list, x, y, w, h, c, id, typ, mets, rng)
     n := (rng = "all") ? 35 : (rng = "m") ? Integer(A_DD) : Integer(rng)
     ser := [], cols := [], names := [], tot := [], curTot := 0, prevTot := 0
     for i, m in mets {
@@ -6364,6 +6797,40 @@ TileChartDraw(g, list, x, y, w, h, c, id) {
     TilePic(g, list, x + 10, y + 30, cw, ch, () => TileChartBmp(cw, ch, typ, ser, cols, names, tot, n, mets, curTot, prevTot))
 }
 
+; Tiles whose points are not days: x:savedby (one bar per hotkey), x:wdavg (Mon-Fri average), tpl_latewd
+; (first metric summed per weekday, bars) and tpl_wkdet (first metric per calendar week, columns).
+TileOwnDraw(g, list, x, y, w, h, c, id, typ, mets, rng) {
+    m1 := mets[1], col := TileColor(id, m1, 1), cw := w - 20, ch := h - 38
+    n := (rng = "all") ? 35 : (rng = "m") ? Integer(A_DD) : Integer(rng)
+    ser := [], names := [], tot := [], mt := [], cols := [], ex := "", sum := 0
+    if (m1 = "x:savedby") {
+        for r in SavedByData(rng, c.daily)
+            ser.Push([r.v]), names.Push(TileMetricName("k:" r.key)), tot.Push(r.v), mt.Push(m1), cols.Push(col), sum += r.v
+        typ := "bar", n := 1
+    } else if (m1 = "x:wdavg" || id = "tpl_wkdet") {
+        if (m1 = "x:wdavg")
+            vals := WeekdayStats("c:all", 28, c.daily, true), xl := ["Mon", "Tue", "Wed", "Thu", "Fri"], nm1 := "Actions per day (4-week average)"
+        else
+            wk := WeekSums(m1, c.daily), vals := wk.vals, xl := wk.xl, nm1 := TileMetricName(m1) " per week"
+        for v in vals
+            sum += v
+        if (typ != "col" && typ != "line" && typ != "area")
+            typ := (m1 = "x:wdavg") ? "line" : "col"
+        ser := [vals], names := [nm1], tot := [sum], mt := [m1], cols := [col], n := 5, ex := {xl: xl}
+    } else {                                           ; tpl_latewd
+        vals := WeekdayStats(m1, n, c.daily, false)
+        for i, v in vals
+            ser.Push([v]), names.Push(["Mon", "Tue", "Wed", "Thu", "Fri"][i]), tot.Push(v), mt.Push(m1), cols.Push(col), sum += v
+        typ := "bar", n := 1
+    }
+    TileLabel(g, list, x, y, w, c)
+    if (sum <= 0 || !ser.Length) {                     ; nothing yet: the plain "no data yet" line (never a divide by zero)
+        TileSub(g, list, x + 10, y + 40, w - 20, "No data yet")
+        return
+    }
+    TilePic(g, list, x + 10, y + 30, cw, ch, () => TileChartBmp(cw, ch, typ, ser, cols, names, tot, n, mt, 0, 0, ex))
+}
+
 ; Chart types with their own data: "pace" (today by hour vs a usual same weekday), "wow" (this week vs
 ; last week, Mon-Fri, first chosen metric) and "reach" (answered / reached calls, big % + sparkline).
 TileSpecialDraw(g, list, x, y, w, h, c, id, typ, mets, rng) {
@@ -6384,15 +6851,27 @@ TileSpecialDraw(g, list, x, y, w, h, c, id, typ, mets, rng) {
         tot := [0, 0], n := 15, mt := ["c:all", "c:all"]
     } else if (typ = "wow") {
         sinceMon := Mod(Integer(A_WDay) + 5, 7)        ; Monday = 0 ... Sunday = 6
-        sr := TileMetricSeries(base, 28, c.daily), a := [], b := [], sa := 0, sb := 0
+        sr := TileMetricSeries(base, 42, c.daily), a := [], b := [], sa := 0, sb := 0
         Loop 5 {
             k := A_Index - 1
             if (sinceMon - k >= 0) {                   ; this week's days up to today (weekend: all five)
-                v := sr[28 - (sinceMon - k)]
+                v := sr[42 - (sinceMon - k)]
                 a.Push(v), sa += v
             }
-            v2 := sr[28 - (sinceMon + 7 - k)]
+            v2 := sr[42 - (sinceMon + 7 - k)]
             b.Push(v2), sb += v2
+        }
+        if (id = "tpl_vsbest" || id = "tpl_sb_best") { ; compare with the best of the last 4 full weeks instead of just last week
+            b := [], sb := -1
+            Loop 4 {
+                wk := A_Index, row := [], rs := 0
+                Loop 5 {
+                    v3 := sr[42 - (sinceMon + 7 * wk - (A_Index - 1))]
+                    row.Push(v3), rs += v3
+                }
+                if (rs > sb)
+                    sb := rs, b := row
+            }
         }
         if (m1 != base) {                              ; running total of the week
             r := 0
@@ -6406,6 +6885,8 @@ TileSpecialDraw(g, list, x, y, w, h, c, id, typ, mets, rng) {
         nm := "This week vs last week"
         ser := [a, b], cols := [col, dim], tot := [sa, sb], n := 5, mt := [m1, m1]
         names := ["This week · " TileFmt(m1, sa), "Last week · " TileFmt(m1, sb)]
+        if (id = "tpl_vsbest" || id = "tpl_sb_best")
+            nm := "", names[2] := "Best of last 4 weeks · " TileFmt(m1, sb)
         ex := {xl: ["Mon", "Tue", "Wed", "Thu", "Fri"], len: [a.Length, 5], dash: [false, true]}
         while (a.Length < 5)
             a.Push(0)
@@ -6640,7 +7121,7 @@ TileChartBmp(wl, hl, typ, ser, cols, names, tot, n, mets, curTot, prevTot, ex :=
                 u := TileUnit(mets[i]), umx[u] := Max(umx.Get(u, 0), t)
                 vw := Max(vw, StrLen(TileFmt(mets[i], t)) * 6.4 + 4)
             }
-            fit := Max(1, Floor(h / 20)), cut := (m > fit)             ; rows that fit; the last row says "+N more"
+            fit := Max(1, Floor(h / 16)), cut := (m > fit)            ; rows that fit; the last row says "+N more"
             if (cut && fit > 1)
                 fit -= 1
             mr := Min(m, fit), rowH := h / (mr + (cut ? 1 : 0)), bh := Max(2, Min(22, rowH - 6))
@@ -7565,94 +8046,120 @@ ScreenText(maxItems := 600) {
 }
 
 ; =====================================================================
-;  REPLY PICKER  (Ctrl+Alt+X): every reply and request in one list
-;  Number key or click = run it. Up/Down + Enter work too. Esc = close.
+;  REPLY PICKER  (Ctrl+Alt+X): a grid of buttons for every reply and request
+;  1-8 or click = pick. Type to filter. Enter = the suggested one. Esc closes.
+;  4 = Requests: a small menu opens to the right (1-4 pick inside it, Esc / Left = back).
 ; =====================================================================
-PICKER_ITEMS := [["reply", PodReply], ["replyupd", UpdateReply], ["confirm", ConfirmedInfo], ["noanswer", NoAnswer]
-               , ["update", UpdateRequest], ["driver", DriverDetails], ["podreq", PodRequest], ["eta", EtaRequest], ["detention", Detention]
-               , ["layover", Layover], ["forward", PodForward], ["lumper", LumperRequest, "Lumper request"]]   ; 3rd = name for entries with no hotkey
+; [id, name, icon, what it runs]   1-4 = "PICK ONE" (4 = the Requests menu), 5-8 = "FOR THE CUSTOMER"
+PICKER_BTNS := [["reply", "Received", "✔", PodReply], ["confirm", "Call card", "📇", ConfirmedInfo], ["noanswer", "Unreachable", "📵", Unreachable], ["requests", "Requests ▸", "📨", ""]
+              , ["detention", "Detention", "⏱", Detention], ["layover", "Layover", "🌙", Layover], ["forward", "Forward POD", "📤", PodForward], ["lumper", "Lumper", "📦", LumperRequest]]
+PICKER_SUBS := [["update", "Update request", UpdateRequest], ["driver", "Driver details", DriverDetails], ["podreq", "POD request", PodRequest], ["eta", "ETA request", EtaRequest]]
 
 ReplyPicker() {
+    at := WinExist("A")                               ; the window you were in: the picker opens on its screen
+    ; items: 1-8 buttons, 9-12 the Requests items, 13+ your own shortcuts (chips)
     items := []
-    for pi, it in PICKER_ITEMS {                      ; num = fixed number key (slot in the list: 1-9, 0 = 10th)
-        if (it.Length >= 3)                           ; picker-only entry: no key combo
-            items.Push({id: it[1], num: pi <= 10 ? pi : 0, name: it[3], keys: "", fn: it[2]})
-        else
-            items.Push({id: it[1], num: pi <= 10 ? pi : 0, name: BINDS_DEF[it[1]][3], keys: KeyText(BINDS.Has(it[1]) ? BINDS[it[1]] : BINDS_DEF[it[1]][1]), fn: it[2]})
+    for bi, b in PICKER_BTNS {
+        kind := b[1] = "requests" ? "menu" : "btn"
+        keys := kind = "menu" ? "4 choices" : BINDS_DEF.Has(b[1]) ? KeyStr(b[1]) : "picker only"
+        items.Push({id: b[1], kind: kind, num: bi, name: b[2], icon: b[3], keys: keys, fn: b[4], parent: 0, ctls: [], roles: [], bx: 0, by: 0})
     }
+    for si, sb in PICKER_SUBS
+        items.Push({id: sb[1], kind: "sub", num: si, name: sb[2], icon: "", keys: KeyStr(sb[1]), fn: sb[3], parent: 4, ctls: [], roles: [], bx: 0, by: 0})
+    nChip := 0
     for trig, txt in CUSTOM {
-        items.Push({id: "c_" RegExReplace(StrReplace(StrReplace(StrReplace(StrReplace(trig, "^", "C"), "!", "A"), "+", "S"), "#", "W"), "\W", "_"), num: 0, name: StrReplace(SubStr(txt, 1, 40), "`n", " ") (StrLen(txt) > 40 ? "…" : ""), keys: CustomLabel(trig), fn: CustomRunFn(txt)})
+        if (nChip >= 12)
+            break
+        nChip++
+        items.Push({id: "c_" RegExReplace(StrReplace(StrReplace(StrReplace(StrReplace(trig, "^", "C"), "!", "A"), "+", "S"), "#", "W"), "\W", "_"), kind: "chip", num: 0
+            , name: StrReplace(SubStr(txt, 1, 40), "`n", " ") (StrLen(txt) > 40 ? "…" : ""), icon: "", keys: CustomLabel(trig), fn: CustomRunFn(txt), parent: 0, ctls: [], roles: [], bx: 0, by: 0})
     }
-    if (items.Length > 15)                            ; 1-9 and 0 have number keys, the rest click
-        items.Length := 15
-    ; ---- smart order: best match for the open email first, then your habits for this time of day ----
-    sug := PickerSuggest(items)                       ; {idx, why} or {idx: 0}
+    sug := PickerSuggest(items)                       ; {idx, why} or {idx: 0}; a Requests item lights up button 4
     bucket := A_Hour < 11 ? "am" : A_Hour <= 14 ? "mid" : "pm"
     last := ""
     try last := IniRead(INI_FILE, "picker", "last", "")
-    cnt := []
+    lastSub := false
+    for sb in PICKER_SUBS
+        if (sb[1] = last)
+            lastSub := true
+    cnt := []                                         ; how often you picked each one at this time of day
     for i, it in items {
         c := 0
         try c := Integer(IniRead(INI_FILE, "picker", it.id "_" bucket, 0))
         cnt.Push(c)
     }
-    order := []                                       ; item indexes, best first; ties keep the list order
-    if sug.idx
-        order.Push(sug.idx)
-    Loop items.Length {
-        best := 0
-        for i, it in items {
-            skip := false
-            for o in order
-                if (o = i)
-                    skip := true
-            if (!skip && (!best || cnt[i] > cnt[best]))
-                best := i
-        }
-        if best
-            order.Push(best)
-    }
-    W := 380, X := 16, rowH := 30
+    W := 520, X := 16, colW := 236, bw := 114, bh := 64, gp := 8, by0 := 58
+    colX := [X, X + colW + 16]
     g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")
     g.BackColor := UI_BG
     g.MarginX := 0, g.MarginY := 0
     g.AddText("x0 y0 w" W " h4 Background" UI_ACCENT)
-    g.SetFont("s9 w700 c" UI_ACCENT, "Segoe UI")
-    hdr := g.AddText("x" X " y12 w170", "PICK ONE")
+    g.SetFont("s11 w700 c" UI_ACCENT, "Segoe UI")
+    hdr := g.AddText("x" X " y10 w200 h22 +0x200 +0x80", "Pick one")
     g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
-    hint := g.AddText("x" (X + 170) " y13 w" (W - 2 * X - 170 - 26) " Right", sug.idx ? "suggested: " sug.why : "")
+    g.AddText("x" (X + 200) " y10 w" (W - 2 * X - 200 - 26) " h22 Right +0x200 +0x80", sug.idx ? "suggested: " sug.why : "")
     g.SetFont("s11 w700 c" UI_DIM, "Segoe UI")
-    xb := g.AddText("x" (W - X - 20) " y8 w22 h22 Center +0x200", "✕")       ; close button
+    xb := g.AddText("x" (W - X - 20) " y10 w22 h22 Center +0x200", "✕")       ; close button
     xb.OnEvent("Click", (*) => (state.closed := true))
-    rows := []
-    y0 := 34
-    for i, it in items {
-        g.SetFont("s10 w700 c" UI_ACCENT, "Segoe UI")
-        a := g.AddText("x" X " y" y0 " w28 h" (rowH - 4) " Center +0x200 Background" UI_PANEL, "")
-        g.SetFont("s10 w400 c" UI_TEXT, "Segoe UI")
-        b := g.AddText("x" (X + 32) " y" y0 " w" (W - 2 * X - 32 - 110) " h" (rowH - 4) " +0x200 +0xC Background" UI_PANEL, "  " it.name)
-        g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
-        c := g.AddText("x" (W - X - 110) " y" y0 " w110 h" (rowH - 4) " Right +0x200 Background" UI_PANEL, it.keys "  ")
-        for ctl in [a, b, c]
-            ctl.OnEvent("Click", ClickFn(i))
-        rows.Push([a, b, c])
+    g.SetFont("s8 w700 c" UI_DIM, "Segoe UI")
+    g.AddText("x" colX[1] " y38 w" colW, "PICK ONE")
+    g.AddText("x" colX[2] " y38 w" colW, "FOR THE CUSTOMER")
+    HW := Map()                                       ; control handle -> item index (for hover)
+    subMap := Map()                                       ; same for the Requests menu rows
+    Loop 8 {
+        bn := A_Index
+        it := items[bn]
+        colN := bn <= 4 ? 1 : 2, colK := Mod(bn - 1, 2), rowN := Mod(bn - 1, 4) // 2
+        it.bx := colX[colN] + colK * (bw + gp), it.by := by0 + rowN * (bh + gp)
+        star := (it.id = last || (it.kind = "menu" && lastSub)) ? "★" : ""
+        AddPart(bn, "num", "s8 w700", " " bn, it.bx, it.by, 24, 26)
+        AddPart(bn, "icon", "s13 w400", it.icon, it.bx + 24, it.by, bw - 48, 26, "Segoe UI Emoji")
+        AddPart(bn, "star", "s9 w700", star, it.bx + bw - 24, it.by, 24, 26)
+        AddPart(bn, "name", "s10 w600", it.name, it.bx, it.by + 26, bw, 20)
+        AddPart(bn, "keys", "s8 w400", it.keys, it.bx, it.by + 46, bw, 18)
+    }
+    bd := []                                          ; the accent frame around the suggested button
+    Loop 4
+        bd.Push(g.AddText("x0 y0 w2 h2 Hidden Background" UI_ACCENT))
+    y := by0 + 2 * bh + gp
+    if (items.Length > 12) {                          ; YOURS: your own shortcuts as chips
+        g.SetFont("s8 w700 c" UI_DIM, "Segoe UI")
+        g.AddText("x" X " y" (y + 10) " w200", "YOURS")
+        cx := X, cy := y + 28
+        Loop items.Length - 12 {
+            ci := 12 + A_Index
+            it := items[ci]
+            g.SetFont("s9 w400 c" UI_TEXT, "Segoe UI")
+            ctxt := (it.id = last ? "★ " : "") it.name
+            cw := Min(W - 2 * X, 22 + StrLen(ctxt) * 7)
+            if (cx > X && cx + cw > W - X)
+                cx := X, cy += 30
+            ctl := g.AddText("x" cx " y" cy " w" cw " h24 Center +0x200 +0x80 Background" UI_PANEL, ctxt)
+            ctl.OnEvent("Click", ClickFn(ci))
+            HW[ctl.Hwnd] := ci
+            it.ctls.Push(ctl), it.roles.Push("name")
+            cx += cw + 6
+        }
+        y := cy + 24
     }
     g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
-    foot := g.AddText("x" X " y" (y0 + items.Length * rowH + 4) " w" (W - 2 * X) " Center", "type to filter  ·  1-9 = slots  ·  Enter = top  ·  Esc closes")
-    H := y0 + items.Length * rowH + 28
-    state := {sel: sug.idx ? 1 : 0, pick: 0, filter: "", vis: [], closed: false}
-    Refresh()
+    g.AddText("x" X " y" (y + 12) " w" (W - 2 * X) " Center", "type to filter  ·  1-8 picks  ·  Enter = suggested  ·  Esc closes")
+    H := y + 36
+    PickerArea(at, &al, &at2, &ar, &ab)
+    state := {cur: sug.idx, pick: 0, filter: "", closed: false, sub: "", subSel: 0, subOff: false, lastC: -1, away: 0, byMouse: false, ml: al, mr: ar, mt: at2, mb: ab}
+    PaintAll()
     Rounded(g.Hwnd)
-    FrontScreen(&l, &t, &r, &bt)
     sw := Round(W * A_ScreenDPI / 96), sh := Round(H * A_ScreenDPI / 96)
-    g.Show("NA x" (l + (r - l - sw) // 2) " y" (t + (bt - t - sh) // 3) " w" W " h" H)
+    g.Show("NA x" (al + (ar - al - sw) // 2) " y" (at2 + (ab - at2 - sh) // 2) " w" W " h" H)
     GlassPopup(g)                                        ; glass theme: see-through like the menu
     KeyWait("Ctrl", "T1"), KeyWait("Alt", "T1")
     Loop {
-        ih := InputHook("L1 T15", "{Esc}{Enter}{Up}{Down}{Backspace}")
+        ih := InputHook("L1 T15", "{Esc}{Enter}{Up}{Down}{Left}{Right}{Backspace}")
         ih.Start()
-        while ih.InProgress && state.pick = 0 && !state.closed
+        while ih.InProgress && state.pick = 0 && !state.closed {
             Sleep(20)
+            HoverTick()
+        }
         ih.Stop()
         if (state.pick || state.closed)
             break
@@ -7660,47 +8167,75 @@ ReplyPicker() {
             break
         k := ih.EndKey
         if (k = "Up" || k = "Down") {
-            if state.vis.Length {
-                state.sel := Mod(state.sel - 1 + (k = "Down" ? 1 : -1) + state.vis.Length * 2, state.vis.Length) + 1
-                Highlight()
+            Nav(k = "Down" ? 1 : -1)
+            continue
+        }
+        if (k = "Left") {                                ; back out of the Requests menu
+            if IsObject(state.sub) {
+                CloseSub()
+                state.subOff := true
             }
             continue
         }
+        if (k = "Right") {
+            if (!IsObject(state.sub) && Owner(state.cur) = 4)
+                OpenSub(true)
+            continue
+        }
         if (k = "Enter") {
-            if (state.sel && state.sel <= state.vis.Length)
-                state.pick := state.vis[state.sel]
+            if (IsObject(state.sub) && state.subSel) {
+                state.pick := 8 + state.subSel
+                break
+            }
+            if !state.cur
+                break
+            if (items[state.cur].kind = "menu") {
+                OpenSub(true)
+                continue
+            }
+            state.pick := state.cur
             break
         }
         if (k = "Esc") {
-            if (state.filter = "")
+            if (IsObject(state.sub) || state.filter = "")   ; Esc closes everything (Requests menu included)
                 break
-            state.filter := ""                           ; first Esc only clears the filter
-            state.sel := sug.idx ? 1 : 0
-            Refresh()
+            state.filter := ""                           ; next Esc only clears the filter
+            Refilter()
             continue
         }
         if (k = "Backspace") {
             state.filter := SubStr(state.filter, 1, -1)
-            state.sel := (state.filter != "" || sug.idx) ? 1 : 0
-            Refresh()
+            Refilter()
             continue
         }
         ch := ih.Input
-        if RegExMatch(ch, "^\d$") {                      ; digits always pick by the position you see
-            n := ch = "0" ? 10 : Integer(ch)
-            for o in state.vis                           ; fixed number, whatever the order or filter
-                if (items[o].num = n)
-                    state.pick := o
-            if state.pick
+        if RegExMatch(ch, "^\d$") {                      ; fixed numbers: always the same button, filter or not
+            n := Integer(ch)
+            if IsObject(state.sub) {                     ; inside Requests: 1-4 pick an item
+                if (n >= 1 && n <= 4) {
+                    state.pick := 8 + n
+                    break
+                }
+                continue
+            }
+            if (n = 4) {
+                if (Owner(state.cur) != 4)
+                    state.cur := 4
+                OpenSub(true)
+                continue
+            }
+            if (n >= 1 && n <= 8) {
+                state.pick := n
                 break
+            }
             continue
         }
         if (ch != "" && Ord(ch) >= 32 && StrLen(state.filter) < 20) {
             state.filter .= ch
-            state.sel := 1
-            Refresh()
+            Refilter()
         }
     }
+    CloseSub()
     try g.Destroy()
     if state.pick {
         try Stat("picker")
@@ -7714,41 +8249,261 @@ ReplyPicker() {
     }
     return
 
-    ClickFn(i) => (*) => (state.pick := i)
-    ; shows only the items matching the filter, in smart order, with numbers by position
-    Refresh() {
-        vis := []
-        for o in order
-            if (state.filter = "" || InStr(items[o].name, state.filter))
-                vis.Push(o)
-        state.vis := vis
-        pos := Map()
-        for p, o in vis
-            pos[o] := p
-        for i, row in rows {
-            if pos.Has(i) {
-                p := pos[i]
-                it := items[i]
-                row[1].Text := it.num ? (it.num = 10 ? 0 : it.num) : ""
-                row[2].Text := "  " (it.id = last ? "★ " : "") (sug.idx = i && state.filter = "" ? "• " : "") it.name
-                for ctl in row
-                    ctl.Move(, y0 + (p - 1) * rowH)
-                for ctl in row
-                    ctl.Visible := true
-            } else
-                for ctl in row
-                    ctl.Visible := false
-        }
-        hdr.Text := state.filter = "" ? "PICK ONE" : "FILTER: " state.filter
-        Highlight()
+    KeyStr(id) => StrReplace(KeyText(BINDS.Has(id) ? BINDS[id] : BINDS_DEF[id][1]), "  ", "+")
+    ClickFn(i) => (*) => ClickItem(i)
+    SubClickFn(i) => (*) => (state.pick := i)
+    Owner(i) => (i && items[i].parent) ? items[i].parent : i            ; a Requests item belongs to button 4
+    RoleColor(role, dim := false) => dim ? UI_BAR : role = "num" ? UI_ACCENT : role = "star" ? UI_GOLD : role = "keys" ? UI_DIM : UI_TEXT
+
+    ; one piece of a button (all pieces share the button colour, so it looks like one block)
+    AddPart(idx, role, font, txt, x, y, w, h, face := "Segoe UI") {
+        local ctl
+        g.SetFont(font " c" RoleColor(role), face)
+        ctl := g.AddText("x" x " y" y " w" w " h" h " " (role = "num" ? "" : "Center ") "+0x200 +0x80 Background" UI_PANEL, txt)
+        ctl.OnEvent("Click", ClickFn(idx))
+        HW[ctl.Hwnd] := idx
+        items[idx].ctls.Push(ctl), items[idx].roles.Push(role)
     }
-    Highlight() {
-        for i, row in rows
-            for ctl in row {
-                ctl.Opt("Background" (state.sel && state.sel <= state.vis.Length && state.vis[state.sel] = i ? "" UI_HOVER "" : UI_PANEL))
+
+    ClickItem(i) {
+        if (items[i].kind = "menu") {
+            if (Owner(state.cur) != 4)
+                state.cur := i
+            OpenSub(true)
+            PaintAll()
+        } else
+            state.pick := i
+    }
+
+    ; does button/chip i fit the typed filter? (button 4 also fits when one of its items does)
+    Matches(i) {
+        local it, s
+        if (state.filter = "")
+            return true
+        it := items[i]
+        if InStr(it.name, state.filter)
+            return true
+        if (it.kind = "menu")
+            for s in [9, 10, 11, 12]
+                if InStr(items[s].name, state.filter)
+                    return true
+        return false
+    }
+
+    ; the item Enter picks: no filter = the suggestion, else the best visible match (your habits break ties)
+    BestMatch() {
+        local best, i, it
+        if (state.filter = "")
+            return sug.idx
+        best := 0
+        for i, it in items {
+            if !InStr(it.name, state.filter)
+                continue
+            if (!best || cnt[i] > cnt[best])
+                best := i
+        }
+        return best
+    }
+
+    Refilter() {
+        state.cur := BestMatch()
+        hdr.Text := state.filter = "" ? "Pick one" : "Filter: " state.filter
+        if (IsObject(state.sub) && state.cur && items[state.cur].kind = "sub")
+            state.subSel := items[state.cur].num
+        PaintAll()
+    }
+
+    ; colours: highlighted button, dimmed non-matches, the frame round the suggestion
+    PaintAll() {
+        local i, it, k, ctl, bg, dim, sb, x, y, b
+        for i, it in items {
+            if (it.kind = "sub")
+                continue
+            bg := (state.cur && Owner(state.cur) = i) ? UI_HOVER : UI_PANEL
+            dim := !Matches(i)
+            for k, ctl in it.ctls {
+                ctl.Opt("Background" bg " c" RoleColor(it.roles[k], dim))
                 ctl.Redraw()
             }
+        }
+        sb := (sug.idx && state.filter = "") ? Owner(sug.idx) : 0
+        if sb {
+            x := items[sb].bx, y := items[sb].by
+            bd[1].Move(x - 2, y - 2, bw + 4, 2)
+            bd[2].Move(x - 2, y + bh, bw + 4, 2)
+            bd[3].Move(x - 2, y - 2, 2, bh + 4)
+            bd[4].Move(x + bw, y - 2, 2, bh + 4)
+            for b in bd
+                b.Visible := true
+        } else
+            for b in bd
+                b.Visible := false
+        PaintSub()
     }
+
+    PaintSub() {
+        local s, it, k, ctl, bg, dim
+        if !IsObject(state.sub)
+            return
+        for s in [9, 10, 11, 12] {
+            it := items[s]
+            bg := state.subSel = it.num ? UI_HOVER : UI_PANEL
+            dim := state.filter != "" && !InStr(it.name, state.filter)
+            for k, ctl in it.ctls {
+                ctl.Opt("Background" bg " c" RoleColor(it.roles[k], dim))
+                ctl.Redraw()
+            }
+        }
+    }
+
+    ; Requests menu: opens to the right of the picker (left if there is no room)
+    OpenSub(kb) {
+        local SW, rh, SHt, sg, s, it, y, nc, na, kc, ctl, role, gx, gy, gw, gh, dpi, sx, sy, cy, ssw, ssh
+        if IsObject(state.sub)
+            return
+        SW := 250, rh := 30, SHt := 32 + 4 * rh + 24
+        sg := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000 +Owner" g.Hwnd)
+        sg.BackColor := UI_BG
+        sg.MarginX := 0, sg.MarginY := 0
+        sg.AddText("x0 y0 w" SW " h4 Background" UI_ACCENT)
+        sg.SetFont("s9 w700 c" UI_ACCENT, "Segoe UI")
+        sg.AddText("x10 y10 w" (SW - 44), "REQUESTS")
+        sg.SetFont("s11 w700 c" UI_DIM, "Segoe UI")
+        sg.AddText("x" (SW - 30) " y6 w22 h22 Center +0x200", "✕").OnEvent("Click", (*) => (state.closed := true))   ; close button
+        for s in [9, 10, 11, 12] {
+            it := items[s]
+            it.ctls := [], it.roles := []
+            y := 32 + (it.num - 1) * rh
+            sg.SetFont("s10 w700 c" UI_ACCENT, "Segoe UI")
+            nc := sg.AddText("x10 y" y " w26 h" (rh - 4) " Center +0x200 Background" UI_PANEL, it.num)
+            sg.SetFont("s10 w400 c" UI_TEXT, "Segoe UI")
+            na := sg.AddText("x36 y" y " w" (SW - 146) " h" (rh - 4) " +0x200 +0x80 Background" UI_PANEL, (it.id = last ? "★ " : "  ") it.name)
+            sg.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
+            kc := sg.AddText("x" (SW - 110) " y" y " w100 h" (rh - 4) " Right +0x200 +0x80 Background" UI_PANEL, it.keys "  ")
+            for ctl, role in Map(nc, "num", na, "name", kc, "keys") {
+                ctl.OnEvent("Click", SubClickFn(s))
+                subMap[ctl.Hwnd] := s
+                it.ctls.Push(ctl), it.roles.Push(role)
+            }
+        }
+        sg.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
+        sg.AddText("x10 y" (32 + 4 * rh + 4) " w" (SW - 20) " Center", "1-4 picks  ·  ← back  ·  Esc closes")
+        WinGetPos(&gx, &gy, &gw, &gh, "ahk_id " g.Hwnd)   ; screen pixels
+        dpi := A_ScreenDPI / 96
+        ssw := Round(SW * dpi), ssh := Round(SHt * dpi)
+        sx := gx + Round((items[4].bx + bw) * dpi)         ; left edge = right edge of button 4 (overlaps the customer column)
+        sy := gy + Round(items[4].by * dpi)                ; top = top of button 4
+        if (sx + ssw > state.mr)                           ; no room on the right: flip to the left of button 4
+            sx := gx + Round(items[4].bx * dpi) - ssw
+        sx := Max(state.ml, Min(sx, state.mr - ssw))
+        sy := Max(state.mt, Min(sy, state.mb - ssh))
+        Rounded(sg.Hwnd)
+        sg.Show("NA x" sx " y" sy " w" SW " h" SHt)
+        GlassPopup(sg)
+        state.sub := sg
+        state.byMouse := !kb, state.away := 0
+        state.subSel := kb ? ((state.cur && items[state.cur].kind = "sub") ? items[state.cur].num : 1) : 0
+        PaintSub()
+    }
+
+    CloseSub() {
+        if IsObject(state.sub) {
+            try state.sub.Destroy()
+            state.sub := ""
+            state.subSel := 0
+            subMap.Clear()
+        }
+    }
+
+    ; Up/Down: through the Requests items if that menu is open, else through the buttons and chips
+    Nav(d) {
+        local nav, i, it, pos, p
+        if IsObject(state.sub) {
+            state.subSel := state.subSel = 0 ? (d > 0 ? 1 : 4) : Mod(state.subSel - 1 + d + 4, 4) + 1
+            PaintSub()
+            return
+        }
+        nav := []
+        for i, it in items
+            if (it.kind != "sub" && Matches(i))
+                nav.Push(i)
+        if !nav.Length
+            return
+        pos := 0
+        for p, i in nav
+            if (i = Owner(state.cur))
+                pos := p
+        pos := pos = 0 ? (d > 0 ? 1 : nav.Length) : Mod(pos - 1 + d + nav.Length, nav.Length) + 1
+        state.cur := nav[pos]
+        PaintAll()
+    }
+
+    ; mouse: hover highlights; hovering button 4 opens Requests (right next to it); it closes when the mouse stays away ~400 ms
+    HoverTick() {
+        local mw, mc, i
+        mw := 0, mc := 0
+        try MouseGetPos(, , &mw, &mc, 2)
+        if (IsObject(state.sub) && state.byMouse) {      ; Requests stays open while the mouse is on button 4 or on it
+            if (mw = state.sub.Hwnd || (HW.Has(mc) && items[HW[mc]].kind = "menu"))
+                state.away := 0
+            else if !state.away
+                state.away := A_TickCount
+            else if (A_TickCount - state.away > 400 || GetKeyState("LButton")) {   ; away ~400 ms, or a click elsewhere
+                state.away := 0
+                state.subOff := false
+                CloseSub()
+                state.lastC := -1                                  ; re-light the button under the mouse
+            }
+        }
+        if (mc = state.lastC)
+            return
+        state.lastC := mc
+        if HW.Has(mc) {
+            i := HW[mc]
+            if (IsObject(state.sub) && items[i].kind != "menu")
+                return                                   ; the menu overlaps the customer column: crossing it doesn't close it
+            if (Owner(state.cur) != i) {
+                state.cur := i
+                PaintAll()
+            }
+            if (items[i].kind = "menu") {
+                if (!IsObject(state.sub) && !state.subOff)
+                    OpenSub(false)
+            } else
+                state.subOff := false
+        } else if subMap.Has(mc) {
+            state.subSel := items[subMap[mc]].num
+            PaintSub()
+        }
+    }
+}
+
+; Work area of the screen the window is on; no window (or it is minimised) = the screen the mouse is on.
+PickerArea(hwnd, &l, &t, &r, &b) {
+    cx := "", cy := ""
+    if hwnd {
+        try {
+            if (WinGetMinMax("ahk_id " hwnd) != -1) {
+                WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " hwnd)
+                cx := wx + ww // 2, cy := wy + wh // 2
+            }
+        }
+    }
+    n := cx = "" ? 0 : PickerMonitor(cx, cy)
+    if !n
+        n := PickerMonitor(CursorX(), CursorY())
+    if !n
+        n := MonitorGetPrimary()
+    MonitorGetWorkArea(n, &l, &t, &r, &b)
+}
+
+PickerMonitor(x, y) {
+    Loop MonitorGetCount() {
+        MonitorGet(A_Index, &ml, &mt, &mr, &mb)
+        if (x >= ml && x < mr && y >= mt && y < mb)
+            return A_Index
+    }
+    return 0
 }
 
 ; Looks at the open email (UIA, nothing is clicked, bounded read) and guesses which item
@@ -8610,6 +9365,238 @@ CallNote(d, c) {
 }
 
 ; The card. Returns {state, you, details, driver, phone, truck, trailer, emptyCity, emptyTime} or "".
+; ---- call card weather: Open-Meteo forecast + NWS alerts ----
+; Async (WinHttp + SetTimer), never blocks the card. Only "CITY, ST" and coordinates leave the PC.
+; Any failure = no chip (one line in the log). Cached per city for the session.
+WX_GEO := Map(), WX_FC := Map(), WX_AL := Map()       ; per city: lat/lon, forecast json, alert
+
+WxStateName(ab) {
+    static m := Map()
+    if !m.Count
+        for p in StrSplit("AL=Alabama,AK=Alaska,AZ=Arizona,AR=Arkansas,CA=California,CO=Colorado,CT=Connecticut,DE=Delaware,DC=District of Columbia,FL=Florida,GA=Georgia,HI=Hawaii,ID=Idaho,IL=Illinois,IN=Indiana,IA=Iowa,KS=Kansas,KY=Kentucky,LA=Louisiana,ME=Maine,MD=Maryland,MA=Massachusetts,MI=Michigan,MN=Minnesota,MS=Mississippi,MO=Missouri,MT=Montana,NE=Nebraska,NV=Nevada,NH=New Hampshire,NJ=New Jersey,NM=New Mexico,NY=New York,NC=North Carolina,ND=North Dakota,OH=Ohio,OK=Oklahoma,OR=Oregon,PA=Pennsylvania,RI=Rhode Island,SC=South Carolina,SD=South Dakota,TN=Tennessee,TX=Texas,UT=Utah,VT=Vermont,VA=Virginia,WA=Washington,WV=West Virginia,WI=Wisconsin,WY=Wyoming", ",")
+            m[SubStr(p, 1, 2)] := SubStr(p, 4)
+    ab := StrUpper(ab)
+    return m.Has(ab) ? m[ab] : ""
+}
+
+; async GET; returns the request or ""
+WxReq(url) {
+    try {
+        req := ComObject("WinHttp.WinHttpRequest.5.1")
+        req.Open("GET", url, true)
+        req.SetTimeouts(3000, 3000, 4000, 4000)
+        req.SetRequestHeader("User-Agent", "Haulkey")
+        req.Send()
+        return req
+    }
+    return ""
+}
+
+; 1 = answered, 0 = still waiting, -1 = failed
+WxDone(req) {
+    try return req.WaitForResponse(0) ? 1 : 0
+    return -1
+}
+
+; geocoding answer -> {lat, lon} of the result whose state matches, or ""
+WxParseGeo(txt, stAb) {
+    full := WxStateName(stAb)
+    if (full = "")
+        return ""
+    for chunk in StrSplit(txt, '{"id":') {
+        if !RegExMatch(chunk, '"latitude":(-?[\d.]+)', &a) || !RegExMatch(chunk, '"longitude":(-?[\d.]+)', &b)
+            continue
+        if RegExMatch(chunk, '"admin1":"([^"]*)"', &m) && StrLower(m[1]) = StrLower(full)
+            return {lat: Round(a[1] + 0, 4), lon: Round(b[1] + 0, 4)}
+    }
+    return ""
+}
+
+; NWS answer -> the worst Severe/Extreme or "...Warning" event name, or ""
+WxParseAlert(txt) {
+    best := "", bestRank := 0
+    for chunk in StrSplit(txt, '"properties"') {
+        if !RegExMatch(chunk, '"event":\s*"([^"]+)"', &e)
+            continue
+        sev := RegExMatch(chunk, '"severity":\s*"(\w+)"', &s) ? s[1] : ""
+        if !(sev = "Severe" || sev = "Extreme" || RegExMatch(e[1], "i)warning$"))
+            continue
+        rank := (sev = "Extreme" ? 3 : sev = "Severe" ? 2 : 1)
+        if (rank > bestRank)
+            best := e[1], bestRank := rank
+    }
+    return best
+}
+
+; one hourly value (by position) or ""
+WxNum(json, name, idx) {
+    if !RegExMatch(json, '"' name '":\[([^\]]*)\]', &m)
+        return ""
+    a := StrSplit(m[1], ",")
+    v := idx <= a.Length ? Trim(a[idx]) : ""
+    return IsNumber(v) ? v + 0 : ""
+}
+
+; forecast json + local hour ("2026-12-05T08:00") + alert -> {items, alert, label, temp} or "" (nothing to warn about)
+WxCompute(json, tgt, label, alert) {
+    idx := 0
+    if RegExMatch(json, '"hourly":\{"time":\[([^\]]*)\]', &m)
+        for i, t in StrSplit(m[1], ",")
+            if (Trim(t, '"') = tgt) {
+                idx := i
+                break
+            }
+    items := [], tempTxt := ""
+    if idx {
+        code := WxNum(json, "weather_code", idx), temp := WxNum(json, "temperature_2m", idx)
+        pre := WxNum(json, "precipitation", idx), snow := WxNum(json, "snowfall", idx), gust := WxNum(json, "wind_gusts_10m", idx)
+        if (temp != "")
+            tempTxt := Round(temp) "°F"
+        isSnow := (snow != "" && snow > 0) || (code != "" && (code = 71 || code = 73 || code = 75 || code = 77 || code = 85 || code = 86))
+        if (code != "" && code >= 95 && code <= 99)
+            items.Push("⛈ Thunderstorms")
+        if (code != "" && (code = 56 || code = 57))
+            items.Push("🧊 Freezing drizzle")
+        else if (code != "" && (code = 66 || code = 67))
+            items.Push("🧊 Freezing rain")
+        if isSnow
+            items.Push((code = 75 || code = 86 || (snow != "" && snow >= 0.5)) ? "❄ Heavy snow" : "❄ Snow")
+        else if ((code != "" && (code = 65 || code = 82)) || (pre != "" && pre >= 0.3))
+            items.Push("🌧 Heavy rain")
+        if (gust != "" && gust >= 40)
+            items.Push("💨 Gusts " Round(gust) " mph")
+        if (temp != "" && temp <= 10)
+            items.Push("🥶 Extreme cold")
+        else if (temp != "" && temp >= 100)
+            items.Push("🔥 Extreme heat")
+    }
+    if (items.Length = 0 && alert = "")
+        return ""
+    while (items.Length > 2)
+        items.Pop()
+    return {items: items, alert: alert, label: label, temp: tempTxt}
+}
+
+; paints a result on a card chip; safe if the card was closed meanwhile
+WxShow(ctl, hwnd, kind, res) {
+    try {
+        if !WinExist("ahk_id " hwnd)
+            return
+        txt := ""
+        if (res.alert != "")
+            txt := "⚠ " res.alert
+        else
+            for it in res.items
+                txt .= (txt != "" ? " + " : "") it
+        txt .= " at " kind " · " res.label (res.temp != "" ? " · " res.temp : "")
+        w := Min(390, StrLen(txt) * 7 + 18)
+        ctl.Opt("Background" (res.alert != "" ? "B3261E" : "2F6FB0"))
+        ctl.Move(616 - w, , w)
+        ctl.Value := txt
+        ctl.Visible := true
+        ctl.Redraw()
+    }
+}
+
+; starts the weather lookup for one stop; calls cb(res) when there is something to show
+WeatherFetch(pl, cb) {
+    try {
+        city := Trim(RegExReplace(pl.city, "\s+", " "))
+        if !RegExMatch(city, "i)^([^,]+),\s*([A-Z]{2})$", &cm)
+            return
+        info := ApptInfo(pl.when, city)
+        if !IsObject(info)
+            return
+        mins := DateDiff(info.open, A_NowUTC, "Minutes")
+        if (mins > 7 * 1440 - 120 || mins < -360)
+            return                                        ; beyond the 7-day forecast, or long past
+        loc := DateAdd(info.open, ZoneOffset(info.zone), "Minutes")
+        tgt := SubStr(loc, 1, 4) "-" SubStr(loc, 5, 2) "-" SubStr(loc, 7, 2) "T" SubStr(loc, 9, 2) ":00"
+        label := FormatTime(loc, "ddd HH:mm")
+        useAl := (mins <= 48 * 60)                        ; alerts describe now: only for near appointments
+        ck := StrUpper(city), stAb := cm[2]
+        nm := StrReplace(StrReplace(RegExReplace(cm[1], "[^A-Za-z .'-]", ""), " ", "%20"), "'", "%27")
+        job := {t0: A_TickCount, tAll: A_TickCount, req: "", stage: ""}
+        Next()
+        if (job.stage != "done")
+            SetTimer(Poll, 200)
+    } catch as e {
+        Log("weather: " e.Message)
+        return
+    }
+
+    Go(stage, url) {
+        job.stage := stage, job.t0 := A_TickCount
+        job.req := WxReq(url)
+        if !IsObject(job.req)
+            Got(stage, false, "")
+    }
+    Next() {
+        g := WX_GEO.Has(ck) ? WX_GEO[ck] : ""
+        if !(IsObject(g) && (g.ok || A_TickCount - g.t < 600000))
+            return Go("geo", "https://geocoding-api.open-meteo.com/v1/search?name=" nm "&count=10&language=en&format=json&countryCode=US")
+        if !g.ok
+            return Fin(false)
+        f := WX_FC.Has(ck) ? WX_FC[ck] : ""
+        if !(IsObject(f) && A_TickCount - f.t < (f.ok ? 10800000 : 600000))
+            return Go("fc", "https://api.open-meteo.com/v1/forecast?latitude=" g.lat "&longitude=" g.lon
+                . "&hourly=weather_code,temperature_2m,precipitation,snowfall,wind_gusts_10m&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch&timezone=auto&forecast_days=7")
+        if !f.ok
+            return Fin(false)
+        if useAl {
+            a := WX_AL.Has(ck) ? WX_AL[ck] : ""
+            if !(IsObject(a) && A_TickCount - a.t < 1800000)
+                return Go("al", "https://api.weather.gov/alerts/active?point=" g.lat "," g.lon)
+        }
+        Fin(true)
+    }
+    Got(stage, ok, txt) {
+        job.req := ""
+        if (stage = "geo") {
+            r := ok ? WxParseGeo(txt, stAb) : ""
+            WX_GEO[ck] := IsObject(r) ? {ok: true, t: A_TickCount, lat: r.lat, lon: r.lon} : {ok: false, t: A_TickCount}
+            ok := IsObject(r)
+        } else if (stage = "fc") {
+            ok := ok && InStr(txt, '"hourly"')
+            WX_FC[ck] := {ok: ok, t: A_TickCount, json: ok ? txt : ""}
+        } else
+            WX_AL[ck] := {ok: ok, t: A_TickCount, ev: ok ? WxParseAlert(txt) : ""}
+        if !ok
+            Log("weather: " stage " failed for " city)
+        Next()
+    }
+    Fin(ok) {
+        SetTimer(Poll, 0)
+        job.stage := "done"
+        if !ok
+            return
+        al := (useAl && WX_AL.Has(ck)) ? WX_AL[ck].ev : ""
+        res := WxCompute(WX_FC[ck].json, tgt, label, al)
+        if IsObject(res)
+            try cb(res)
+    }
+    Poll() {
+        try {
+            if (A_TickCount - job.tAll > 10000) {          ; whole chain capped at 10 s
+                SetTimer(Poll, 0)
+                job.stage := "done"
+                return
+            }
+            if (A_TickCount - job.t0 > 6000 || !IsObject(job.req))
+                return Got(job.stage, false, "")
+            d := WxDone(job.req)
+            if (d = 0)
+                return
+            if (d = 1 && job.req.Status = 200)
+                return Got(job.stage, true, job.req.ResponseText)
+            Got(job.stage, false, "")
+        } catch as e {
+            SetTimer(Poll, 0)
+            Log("weather: " e.Message)
+        }
+    }
+}
+
 CallCard(d) {
     st := {ok: false, state: d.status, team: d.team, reopen: false, details: false, eta: "", autoEta: "", inAuto: false
           , origCity: Trim(d.HasProp("emptyCity") ? d.emptyCity : ""), origMiles: Trim(d.HasProp("dhMiles") ? d.dhMiles : "")}
@@ -8621,13 +9608,17 @@ CallCard(d) {
     g.AddText("x0 y0 w" W " h4 Background" UI_ACCENT)
     ; header: load + route, then the pickup appointment (delivery details are not shown)
     g.SetFont("s14 w700 c" UI_TEXT, "Segoe UI")
-    g.AddText("x" X " y14 w" TW " +0xC", "Load " d.load)
+    g.AddText("x" X " y14 w200 +0xC", "Load " d.load)      ; narrow: the weather chips (top right) never overlap it
     for i, s in [["Pickup", d.pickup], ["Delivery", d.drop]] {
         g.SetFont("s9 w400 c" UI_DIM, "Segoe UI")
         g.AddText("x" X " y" (44 + (i - 1) * 20) " w66", s[1])
         g.SetFont("s9 w400 c" UI_TEXT, "Segoe UI")
         g.AddText("x" (X + 70) " y" (44 + (i - 1) * 20) " w" (TW - 70) " +0xC", (s[2].city != "" ? s[2].city : "—") "     " (s[2].when != "" ? s[2].when : "—"))
     }
+    ; weather chips (top right, hidden until the forecast / alert arrives and is worth showing)
+    g.SetFont("s8 w700 cFFFFFF", "Segoe UI")
+    wxP := g.AddText("x" (X + TW - 200) " y6 w200 h18 Center +0x200 +0x80 Hidden Background2F6FB0", "")
+    wxD := g.AddText("x" (X + TW - 200) " y26 w200 h18 Center +0x200 +0x80 Hidden Background2F6FB0", "")
     y := 90
     ; reminder chips: equipment, services, requirements, notes (only what's there)
     g.SetFont("s9 w600 cFFFFFF", "Segoe UI")
@@ -8650,6 +9641,8 @@ CallCard(d) {
     }
     if chipN
         y += 28
+    try for hl in HolidayCardLines(d)                 ; holiday today / yesterday at pickup or delivery
+        longs.Push(["", hl])
     for lg in longs {                                 ; long services / requirements: full text, 2 lines
         g.SetFont("s9 w600 c" UI_GOLD, "Segoe UI")
         g.AddText("x" X " y" y " w" TW " h32", (lg[1] != "" ? lg[1] ": " : "") lg[2])
@@ -8784,6 +9777,10 @@ CallCard(d) {
     Hotkey("^1", (*) => SetState("empty"), "On")
     Hotkey("^2", (*) => SetState("on site"), "On")
     HotIfWinActive()
+    if (CFG["weather"] = "On") {                         ; weather chips: async, fills in when it arrives
+        try WeatherFetch(d.pickup, WxShow.Bind(wxP, dh, "pickup"))
+        try WeatherFetch(d.drop, WxShow.Bind(wxD, dh, "delivery"))
+    }
     focusEdit := edits["eta"]                            ; first empty box, in call order
     for k in ["driver", "phone", "truck", "trailer", "emptyCity", "emptyTime", "eta"]
         if (Trim(edits[k].Value) = "") {
@@ -10637,7 +11634,8 @@ ThemeName(mode, style) => style = "Echo" ? (mode = "Dark" ? "Echo dark" : "Echo"
 GLASS_BG := Map("Smoky", 200, "Clear", 130, "Crystal", 60)   ; background strength (0 = invisible, 255 = solid)
 GLASS_SHADOW := 1.7                                            ; letter shadow strength
 GLW := Map()                                                   ; every glass window: hwnd -> its picture state
-GLASS_FAILED := false                                          ; this PC can't do it: old fade everywhere
+GLASS_FAILED := false                                          ; this PC can't do it: old fade everywhere (real GDI+ failures only)
+GLASS_SRC := {file: "", bmp: 0}                                ; the background picture, decoded once
 
 ; Old style (whole window faded): only used if the picture method can't work on this PC.
 GlassAlpha() => CFG["clarity"] = "Crystal" ? 180 : CFG["clarity"] = "Clear" ? 200 : CFG["clarity"] = "Simple" ? 232 : 226
@@ -10653,6 +11651,7 @@ GlassToSimple(*) {
     SaveSetting("wall", "Off")                            ; the way out must be the plain fade (picture off too)
     for hw in [GLW*]
         GlassStop(hw)
+    GlassSrcFree()
     if IsObject(MNU.gui)
         SetTimer(() => ShowMenu(true), -30)
 }
@@ -10683,6 +11682,7 @@ GlassRefreshAll() {
         hws[hw] := true
     if IsObject(MNU.gui)
         try hws[MNU.gui.Hwnd] := true
+    GlassSrcFree()                                        ; picture/theme changed: decode afresh (kept across menu rebuilds)
     for hw in [hws*] {
         if !WinExist("ahk_id " hw)
             continue
@@ -10708,7 +11708,7 @@ GlassStart(hwnd) {
         ; the painted picture: on top of the window, clicks go straight through it
         ov := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x80000 +E0x20 +E0x08000000 +Owner" hwnd)
         ov.Show("NA x0 y0 w1 h1")
-        G := {ov: ov, ovH: ov.Hwnd, win: hwnd, offX: 0, offY: 0, moving: false, w: 0, h: 0, fw: 0, fh: 0, busy: false, first: true, wallKey: "", wallBmp: 0
+        G := {ov: ov, ovH: ov.Hwnd, win: hwnd, offX: 0, offY: 0, moving: false, w: 0, h: 0, fw: 0, fh: 0, busy: false, first: true, wallKey: "", wallBmp: 0, bkKey: "", mis: 0, stopReq: false, still: 0, glowKey: "", glowBmp: []
             , full: true, bands: [], look: "", lx: "", ly: "", glowT: 0, idle: 0, path: 0
             , menu: IsObject(MNU.gui) && hwnd = MNU.gui.Hwnd}
         G.tick := GlassTick.Bind(hwnd)
@@ -10722,8 +11722,9 @@ GlassStart(hwnd) {
         WinSetTransparent(1, "ahk_id " hwnd)  ; the real window: invisible but still clickable
         SetTimer(G.tick, 90)
         return true
-    } catch {
-        GLASS_FAILED := true
+    } catch as e {
+        if (e.Message != "picture not lined up")   ; a bad spot is not a broken PC: only real GDI+ trouble is permanent
+            GLASS_FAILED := true
         GlassStop(hwnd)
         return false
     }
@@ -10766,6 +11767,27 @@ GlassResume(hwnd) {
     }
 }
 
+; Picture drifted off its window: start it again (at most 3 times a minute per window,
+; after that this window uses the plain fade - never a permanent switch-off).
+GlassRestart(hwnd) {
+    static stamps := Map()
+    now := A_TickCount, keep := []
+    for t in (stamps.Has(hwnd) ? stamps[hwnd] : [])
+        if (now - t < 60000)
+            keep.Push(t)
+    stamps[hwnd] := keep
+    for h in [stamps*]                                    ; forget closed windows
+        if !WinExist("ahk_id " h)
+            stamps.Delete(h)
+    GlassStop(hwnd)
+    if (keep.Length >= 3) {
+        try WinSetTransparent(GlassAlpha(), "ahk_id " hwnd)
+        return
+    }
+    keep.Push(now)
+    GlassApply(hwnd)
+}
+
 GlassTick(hwnd) {
     global GLASS_FAILED
     if !GLW.Has(hwnd) || !WinExist("ahk_id " hwnd) {   ; the window closed
@@ -10784,21 +11806,37 @@ GlassTick(hwnd) {
                 G.ov.Hide()
             return
         }
+        if !DllCall("MonitorFromWindow", "Ptr", hwnd, "UInt", 0, "Ptr") {   ; completely off every screen: no pictures
+            SetTimer(G.tick, 250)
+            return
+        }
         if !DllCall("IsWindowVisible", "Ptr", G.ovH)
             G.ov.Show("NA")
         act := WinActive("ahk_id " hwnd)
-        ; the menu (yard, sliding tab line) = smooth; pop-ups = a bit calmer; in the background = calm
-        ; nothing changed for a while: check less often (it speeds up again on the first change)
-        SetTimer(G.tick, !act ? 400 : G.menu ? ((MNU.fades.Count || MNU.tlOn || G.idle = 0) ? 45 : G.idle > 6 ? 150 : 90)
-            : G.idle > 6 ? 160 : 110)
+        WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " hwnd)
+        mx := CursorX(), my := CursorY()
+        over := (mx >= wx && mx < wx + ww && my >= wy && my < wy + wh)
+        ; busy = something may change: mouse over it, recent changes, menu animations, party.
+        ; Nothing changed for ~10 frames and the mouse is away: look only every 200 ms (instantly fast again on any change)
+        busy := over || G.still < 10 || (G.menu && (MNU.fades.Count || MNU.tlOn || MNU.party))
+        SetTimer(G.tick, busy ? (G.menu ? 70 : 90) : (!act && !over) ? 400 : 200)   ; animations stay smooth even when the menu isn't active
         GlassFrame(G)
         if !GLW.Has(hwnd) || GLW[hwnd] != G               ; closed or replaced meanwhile: stale tick, quit quietly
             return
         ; safety: the picture must sit right on the window, or the real buttons are somewhere else
         WinGetPos(&wx, &wy, &ww, &wh, "ahk_id " hwnd)
         WinGetPos(&px, &py, &pw, &ph, "ahk_id " G.ovH)
-        if (px < wx - 2 || py < wy - 2 || px + pw > wx + ww + 2 || py + ph > wy + wh + 2 || pw < ww - 32 || ph < wh - 32)
-            throw Error("picture not lined up")
+        if (px < wx - 2 || py < wy - 2 || px + pw > wx + ww + 2 || py + ph > wy + wh + 2 || pw < ww - 32 || ph < wh - 32) {
+            G.mis++                                       ; off by a bit (window moved meanwhile): repaint; if it stays off, restart
+            if (G.mis < 3) {
+                G.full := true
+                return
+            }
+            G.mis := 0
+            GlassRestart(hwnd)
+            return
+        }
+        G.mis := 0
     } catch {
         if !GLW.Has(hwnd) || GLW[hwnd] != G || !WinExist("ahk_id " hwnd)   ; closed or replaced: not a glass problem
             return
@@ -10810,24 +11848,49 @@ GlassTick(hwnd) {
 
 ; Two soft blobs of light in your color, slowly drifting (one cycle ~ a minute).
 GLASS_GLOW := true
-GlassGlow(gr, w, h, a) {
+GlassGlow(G, w, h, a) {
     if !GLASS_GLOW || MNU.party
         return
+    gr := G.gG
+    blobs := [[0.50, 0.42, 0.30, 0.25, 47, 61, UI_ACCENT, 1.0], [0.48, 0.38, 0.62, 0.70, 71, 53, Mix(UI_ACCENT, "FFFFFF", 0.5), 0.5]]
+    key := w "x" h "|" a "|" UI_ACCENT
+    if (key != G.glowKey || G.glowBmp.Length != 2) {         ; each blob drawn once into its own small picture
+        for gb in G.glowBmp
+            if gb[1]
+                try DllCall("gdiplus\GdipDisposeImage", "Ptr", gb[1])
+        G.glowBmp := []
+        for blob in blobs {
+            rw := w * blob[1], rh := h * blob[2]
+            bw := Ceil(rw * 2) + 2, bh := Ceil(rh * 2) + 2
+            alpha := Round(Min(120, 46 + a / 3) * blob[8])
+            bmp := 0, g2 := 0, path := 0, brush := 0
+            DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", bw, "Int", bh, "Int", 0, "Int", 0xE200B, "Ptr", 0, "Ptr*", &bmp)
+            if bmp {
+                DllCall("gdiplus\GdipGetImageGraphicsContext", "Ptr", bmp, "Ptr*", &g2)
+                DllCall("gdiplus\GdipCreatePath", "Int", 0, "Ptr*", &path)
+                DllCall("gdiplus\GdipAddPathEllipse", "Ptr", path, "Float", 1, "Float", 1, "Float", rw * 2, "Float", rh * 2)
+                DllCall("gdiplus\GdipCreatePathGradientFromPath", "Ptr", path, "Ptr*", &brush)
+                DllCall("gdiplus\GdipSetPathGradientCenterColor", "Ptr", brush, "UInt", (alpha << 24) | Integer("0x" blob[7]))
+                DllCall("gdiplus\GdipSetPathGradientSurroundColorsWithCount", "Ptr", brush, "UInt*", Integer("0x" blob[7]), "Int*", 1)
+                DllCall("gdiplus\GdipFillPath", "Ptr", g2, "Ptr", brush, "Ptr", path)
+                DllCall("gdiplus\GdipDeleteBrush", "Ptr", brush)
+                DllCall("gdiplus\GdipDeletePath", "Ptr", path)
+                DllCall("gdiplus\GdipDeleteGraphics", "Ptr", g2)
+            }
+            G.glowBmp.Push([bmp, bw, bh])
+        }
+        G.glowKey := key
+    }
+    DllCall("gdiplus\GdipGraphicsClear", "Ptr", gr, "UInt", 0)
     t := A_TickCount / 1000
-    for blob in [[0.50, 0.42, 0.30, 0.25, 47, 61, UI_ACCENT, 1.0], [0.48, 0.38, 0.62, 0.70, 71, 53, Mix(UI_ACCENT, "FFFFFF", 0.5), 0.5]] {
+    for i, blob in blobs {
+        gb := G.glowBmp[i]
+        if !gb[1]
+            continue
         cx := w * (blob[3] + 0.38 * Sin(t * 6.2832 / blob[5]))          ; drifts left/right
         cy := h * (blob[4] + 0.30 * Sin(t * 6.2832 / blob[6] + 1.3))    ; and up/down
-        rw := w * blob[1], rh := h * blob[2]
-        alpha := Round(Min(120, 46 + a / 3) * blob[8])
-        path := 0, brush := 0
-        DllCall("gdiplus\GdipCreatePath", "Int", 0, "Ptr*", &path)
-        DllCall("gdiplus\GdipAddPathEllipse", "Ptr", path, "Float", cx - rw, "Float", cy - rh, "Float", rw * 2, "Float", rh * 2)
-        DllCall("gdiplus\GdipCreatePathGradientFromPath", "Ptr", path, "Ptr*", &brush)
-        DllCall("gdiplus\GdipSetPathGradientCenterColor", "Ptr", brush, "UInt", (alpha << 24) | Integer("0x" blob[7]))
-        DllCall("gdiplus\GdipSetPathGradientSurroundColorsWithCount", "Ptr", brush, "UInt*", Integer("0x" blob[7]), "Int*", 1)
-        DllCall("gdiplus\GdipFillPath", "Ptr", gr, "Ptr", brush, "Ptr", path)
-        DllCall("gdiplus\GdipDeleteBrush", "Ptr", brush)
-        DllCall("gdiplus\GdipDeletePath", "Ptr", path)
+        DllCall("gdiplus\GdipDrawImageRect", "Ptr", gr, "Ptr", gb[1], "Float", cx - w * blob[1] - 1, "Float", cy - h * blob[2] - 1
+            , "Float", gb[2], "Float", gb[3])
     }
 }
 
@@ -10847,8 +11910,8 @@ GlassWall(G, w, h, file := "", fx := "", fy := "") {
         G.wallBmp := 0, G.wallKey := key
         if !FileExist(file)
             return false
-        src := 0, iw := 0, ih := 0
-        DllCall("gdiplus\GdipCreateBitmapFromFile", "WStr", file, "Ptr*", &src)
+        iw := 0, ih := 0
+        src := GlassSrc(file)                                                 ; decoded once, shared (not freed here)
         if !src
             return false
         DllCall("gdiplus\GdipGetImageWidth", "Ptr", src, "UInt*", &iw)
@@ -10859,10 +11922,8 @@ GlassWall(G, w, h, file := "", fx := "", fy := "") {
         } else {                                                              ; wallpaper: the part under the window
             hMon := DllCall("MonitorFromPoint", "Int64", (fy << 32) | (fx & 0xFFFFFFFF), "UInt", 2, "Ptr")
             mi := Buffer(40, 0), NumPut("UInt", 40, mi)
-            if (!hMon || !DllCall("GetMonitorInfo", "Ptr", hMon, "Ptr", mi)) {
-                DllCall("gdiplus\GdipDisposeImage", "Ptr", src)
+            if (!hMon || !DllCall("GetMonitorInfo", "Ptr", hMon, "Ptr", mi))
                 return false
-            }
             mL := NumGet(mi, 4, "Int"), mT := NumGet(mi, 8, "Int")
             mW := NumGet(mi, 12, "Int") - mL, mH := NumGet(mi, 16, "Int") - mT
             sc := Max(mW / iw, mH / ih)                                       ; wallpaper "fill" on that screen
@@ -10884,7 +11945,7 @@ GlassWall(G, w, h, file := "", fx := "", fy := "") {
         DllCall("gdiplus\GdipDrawImageRectRectI", "Ptr", gf, "Ptr", small, "Int", 0, "Int", 0, "Int", w, "Int", h
             , "Int", 0, "Int", 0, "Int", sw, "Int", shh, "Int", 2, "Ptr", 0, "Ptr", 0, "Ptr", 0)
         DllCall("gdiplus\GdipDeleteGraphics", "Ptr", gs), DllCall("gdiplus\GdipDeleteGraphics", "Ptr", gf)
-        DllCall("gdiplus\GdipDisposeImage", "Ptr", small), DllCall("gdiplus\GdipDisposeImage", "Ptr", src)
+        DllCall("gdiplus\GdipDisposeImage", "Ptr", small)
         G.wallBmp := full
         return true
     }
@@ -10913,10 +11974,10 @@ GlassRelease(G) {
 }
 
 GlassFree(G) {
-    for k in ["gC", "gO", "gS", "gG"]
+    for k in ["gC", "gO", "gS", "gG", "gB"]
         if (G.HasProp(k) && G.%k%)
             try DllCall("gdiplus\GdipDeleteGraphics", "Ptr", G.%k%)
-    for k in ["bmpCap", "bmpOut", "bmpC", "bmpS", "bmpG"]
+    for k in ["bmpCap", "bmpOut", "bmpC", "bmpS", "bmpG", "bmpB"]
         if (G.HasProp(k) && G.%k%)
             try DllCall("gdiplus\GdipDisposeImage", "Ptr", G.%k%)
     for k in ["iaKey", "iaShadow"]
@@ -10931,8 +11992,14 @@ GlassFree(G) {
     for k in ["hbmCap", "hbmOut"]
         if (G.HasProp(k) && G.%k%)
             try DllCall("DeleteObject", "Ptr", G.%k%)
-    for k in ["gC", "gO", "gS", "gG", "bmpCap", "bmpOut", "bmpC", "bmpS", "bmpG", "iaKey", "iaShadow", "hdcCap", "hdcOut", "hbmCap", "hbmOut"]
+    for k in ["gC", "gO", "gS", "gG", "gB", "bmpCap", "bmpOut", "bmpC", "bmpS", "bmpG", "bmpB", "iaKey", "iaShadow", "hdcCap", "hdcOut", "hbmCap", "hbmOut"]
         G.%k% := 0
+    G.bkKey := ""
+    if (G.HasProp("glowBmp") && IsObject(G.glowBmp))
+        for gb in G.glowBmp
+            if gb[1]
+                try DllCall("gdiplus\GdipDisposeImage", "Ptr", gb[1])
+    G.glowBmp := [], G.glowKey := ""
     G.w := 0, G.h := 0, G.fw := 0, G.fh := 0
 }
 
@@ -10951,7 +12018,9 @@ GlassDib(w, h, &hdc, &hbm, &bits) {
 GlassFrame(G) {
     if G.busy                                             ; already painting this window
         return true
-    G.busy := true                                        ; (no Critical: animations keep running meanwhile)
+    G.busy := true
+    wasCrit := A_IsCritical                               ; uninterruptible: a drag can't cut a picture in half
+    Critical("On")
     try {
         m := G.win
         WinGetPos(&x, &y, &w, &h, "ahk_id " m)
@@ -10976,12 +12045,13 @@ GlassFrame(G) {
             GlassDib(w, h, &a, &b, &c), G.hdcCap := a, G.hbmCap := b, G.bitsCap := c
             GlassDib(fw, fh, &a, &b, &c), G.hdcOut := a, G.hbmOut := b, G.bitsOut := c
             gw := Max(1, fw // 4), gh := Max(1, fh // 4), bmp := 0
+            DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", fw, "Int", fh, "Int", 0, "Int", 0xE200B, "Ptr", 0, "Ptr*", &bmp), G.bmpB := bmp
             DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", w, "Int", h, "Int", w * 4, "Int", 0x22009, "Ptr", G.bitsCap, "Ptr*", &bmp), G.bmpCap := bmp
             DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", fw, "Int", fh, "Int", fw * 4, "Int", 0xE200B, "Ptr", G.bitsOut, "Ptr*", &bmp), G.bmpOut := bmp
             DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", fw, "Int", fh, "Int", 0, "Int", 0xE200B, "Ptr", 0, "Ptr*", &bmp), G.bmpC := bmp
             DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", Max(1, fw // 2), "Int", Max(1, fh // 2), "Int", 0, "Int", 0xE200B, "Ptr", 0, "Ptr*", &bmp), G.bmpS := bmp
             DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", gw, "Int", gh, "Int", 0, "Int", 0xE200B, "Ptr", 0, "Ptr*", &bmp), G.bmpG := bmp
-            for pair in [["bmpC", "gC"], ["bmpOut", "gO"], ["bmpS", "gS"], ["bmpG", "gG"]] {
+            for pair in [["bmpC", "gC"], ["bmpOut", "gO"], ["bmpS", "gS"], ["bmpG", "gG"], ["bmpB", "gB"]] {
                 gr := 0
                 DllCall("gdiplus\GdipGetImageGraphicsContext", "Ptr", G.%pair[1]%, "Ptr*", &gr)
                 G.%pair[2]% := gr
@@ -10991,6 +12061,7 @@ GlassFrame(G) {
             DllCall("gdiplus\GdipSetCompositingQuality", "Ptr", G.gC, "Int", 1)
             DllCall("gdiplus\GdipSetSmoothingMode", "Ptr", G.gO, "Int", 4)
             DllCall("gdiplus\GdipSetSmoothingMode", "Ptr", G.gG, "Int", 4)
+            DllCall("gdiplus\GdipSetSmoothingMode", "Ptr", G.gB, "Int", 4)
             path := 0, d := Round(16 * A_ScreenDPI / 96)                       ; the rounded shape, made once per size
             DllCall("gdiplus\GdipCreatePath", "Int", 0, "Ptr*", &path)
             DllCall("gdiplus\GdipAddPathArcI", "Ptr", path, "Int", 0, "Int", 0, "Int", d, "Int", d, "Float", 180, "Float", 90)
@@ -11048,8 +12119,9 @@ GlassFrame(G) {
                 spans.Push([y0, y1])
         }
         look := CFG["clarity"] "|" CFG["wall"] "|" CFG["wallfile"]
-        now := A_TickCount, glowDue := GLASS_GLOW && !MNU.party && now - G.glowT >= 400
+        now := A_TickCount, glowDue := GLASS_GLOW && !MNU.party && now - G.glowT >= 350
         moved := fx != G.lx || fy != G.ly || look != G.look
+        G.still := (spans.Length || moved || G.full) ? 0 : G.still + 1   ; frames in a row with nothing changed (slows the tick)
         if (!spans.Length && !moved && !glowDue && !G.full) {
             G.idle++
             return true
@@ -11075,34 +12147,28 @@ GlassFrame(G) {
         if glowDue {
             G.glowT := now
             DllCall("gdiplus\GdipGraphicsClear", "Ptr", G.gG, "UInt", 0)
-            GlassGlow(G.gG, gw, gh, a)
+            GlassGlow(G, gw, gh, a)
         }
         ; 5) put it together - the whole window if the glow/spot/settings changed, else only the changed strips
-        comp := (G.full || moved || glowDue) ? [[0, fh]] : spans
+        ; the backdrop (picture + tint) is cached: rebuilt only when the spot, size or look changes
+        bkKey := fx "," fy "|" fw "x" fh "|" look "|" a "|" UI_BG "|" GlassDesk()
+        rebuilt := bkKey != G.bkKey
+        if rebuilt {
+            GlassBack(G, fw, fh, fx, fy, a)
+            G.bkKey := bkKey
+        }
+        comp := (G.full || moved || glowDue || rebuilt) ? [[0, fh]] : spans
         G.full := false
-        gO := G.gO, br := 0
-        wallOK := CFG["wall"] = "On" && CFG["wallfile"] != "" && GlassWall(G, fw, fh)
-        if !wallOK                                         ; no picture picked: the desktop wallpaper under the window
-            wallOK := GlassDesk() != "" && GlassWall(G, fw, fh, GlassDesk(), fx, fy)
-        DllCall("gdiplus\GdipCreateSolidFill", "UInt", ((wallOK ? Round(a * 0.55) : a) << 24) | Integer("0x" UI_BG), "Ptr*", &br)
+        gO := G.gO
         for sp in comp {
             ry := sp[1], rh := sp[2] - sp[1]
             DllCall("gdiplus\GdipSetClipRectI", "Ptr", gO, "Int", 0, "Int", ry, "Int", fw, "Int", rh, "Int", 0)
             DllCall("gdiplus\GdipGraphicsClear", "Ptr", gO, "UInt", 0)
-            DllCall("gdiplus\GdipSetClipPath", "Ptr", gO, "Ptr", G.path, "Int", 1)      ; inside the rounded shape
+            DllCall("gdiplus\GdipSetInterpolationMode", "Ptr", gO, "Int", 5)
+            DllCall("gdiplus\GdipDrawImageRectRectI", "Ptr", gO, "Ptr", G.bmpB, "Int", 0, "Int", 0, "Int", fw, "Int", fh
+                , "Int", 0, "Int", 0, "Int", fw, "Int", fh, "Int", 2, "Ptr", 0, "Ptr", 0, "Ptr", 0)   ; the cached tinted glass
+            DllCall("gdiplus\GdipSetClipPath", "Ptr", gO, "Ptr", G.path, "Int", 1)      ; glow: inside the rounded shape
             DllCall("gdiplus\GdipSetInterpolationMode", "Ptr", gO, "Int", 6)
-            if wallOK {                                    ; your picture, softly blurred
-                ia := 0, cm := Buffer(100, 0)
-                for i in [0, 6, 12, 24]
-                    NumPut("Float", 1, cm, i * 4)
-                NumPut("Float", Min(255, a + 80) / 255, cm, 18 * 4)
-                DllCall("gdiplus\GdipCreateImageAttributes", "Ptr*", &ia)
-                DllCall("gdiplus\GdipSetImageAttributesColorMatrix", "Ptr", ia, "Int", 0, "Int", 1, "Ptr", cm, "Ptr", 0, "Int", 0)
-                DllCall("gdiplus\GdipDrawImageRectRectI", "Ptr", gO, "Ptr", G.wallBmp, "Int", 0, "Int", 0, "Int", fw, "Int", fh
-                    , "Int", 0, "Int", 0, "Int", fw, "Int", fh, "Int", 2, "Ptr", ia, "Ptr", 0, "Ptr", 0)
-                DllCall("gdiplus\GdipDisposeImageAttributes", "Ptr", ia)
-            }
-            DllCall("gdiplus\GdipFillPath", "Ptr", gO, "Ptr", br, "Ptr", G.path)        ; the tinted glass
             if (GLASS_GLOW && !MNU.party)
                 DllCall("gdiplus\GdipDrawImageRectRectI", "Ptr", gO, "Ptr", G.bmpG, "Int", 0, "Int", 0, "Int", fw, "Int", fh
                     , "Int", 0, "Int", 0, "Int", gw, "Int", gh, "Int", 2, "Ptr", 0, "Ptr", 0, "Ptr", 0)
@@ -11115,9 +12181,13 @@ GlassFrame(G) {
                 , "Int", 0, "Int", 0, "Int", fw, "Int", fh, "Int", 2, "Ptr", 0, "Ptr", 0, "Ptr", 0)
             DllCall("gdiplus\GdipResetClip", "Ptr", gO)
         }
-        DllCall("gdiplus\GdipDeleteBrush", "Ptr", br)
         DllCall("gdiplus\GdipFlush", "Ptr", gO, "Int", 1)
-        ; 6) show it, exactly over the window
+        ; 6) show it, exactly over the window - unless the window moved while we painted (then repaint next time)
+        WinGetPos(&x2, &y2, &w2, &h2, "ahk_id " m)
+        if (x2 != x || y2 != y || w2 != w || h2 != h || G.moving) {
+            G.full := true
+            return true
+        }
         pt := Buffer(8), NumPut("Int", fx, "Int", fy, pt)
         sz := Buffer(8), NumPut("Int", fw, "Int", fh, sz)
         src := Buffer(8, 0)
@@ -11126,9 +12196,56 @@ GlassFrame(G) {
         return true
     } finally {
         G.busy := false
+        Critical(wasCrit ? "On" : "Off")
         if (G.HasProp("stopReq") && G.stopReq)         ; the window closed while painting
             GlassRelease(G)
     }
+}
+
+; The cached glass backdrop: your picture (or the desktop wallpaper) softly blurred
+; plus the tint, in the rounded shape. Redone only when spot/size/look changes.
+GlassBack(G, fw, fh, fx, fy, a) {
+    gB := G.gB, br := 0, ia := 0
+    wallOK := CFG["wall"] = "On" && CFG["wallfile"] != "" && GlassWall(G, fw, fh)
+    if !wallOK                                             ; no picture picked: the desktop wallpaper under the window
+        wallOK := GlassDesk() != "" && GlassWall(G, fw, fh, GlassDesk(), fx, fy)
+    DllCall("gdiplus\GdipResetClip", "Ptr", gB)
+    DllCall("gdiplus\GdipGraphicsClear", "Ptr", gB, "UInt", 0)
+    DllCall("gdiplus\GdipSetClipPath", "Ptr", gB, "Ptr", G.path, "Int", 1)      ; inside the rounded shape
+    DllCall("gdiplus\GdipSetInterpolationMode", "Ptr", gB, "Int", 6)
+    if (wallOK && G.wallBmp) {                             ; your picture, softly blurred
+        cm := Buffer(100, 0)
+        for i in [0, 6, 12, 24]
+            NumPut("Float", 1, cm, i * 4)
+        NumPut("Float", Min(255, a + 80) / 255, cm, 18 * 4)
+        DllCall("gdiplus\GdipCreateImageAttributes", "Ptr*", &ia)
+        DllCall("gdiplus\GdipSetImageAttributesColorMatrix", "Ptr", ia, "Int", 0, "Int", 1, "Ptr", cm, "Ptr", 0, "Int", 0)
+        DllCall("gdiplus\GdipDrawImageRectRectI", "Ptr", gB, "Ptr", G.wallBmp, "Int", 0, "Int", 0, "Int", fw, "Int", fh
+            , "Int", 0, "Int", 0, "Int", fw, "Int", fh, "Int", 2, "Ptr", ia, "Ptr", 0, "Ptr", 0)
+        DllCall("gdiplus\GdipDisposeImageAttributes", "Ptr", ia)
+    }
+    DllCall("gdiplus\GdipCreateSolidFill", "UInt", ((wallOK ? Round(a * 0.55) : a) << 24) | Integer("0x" UI_BG), "Ptr*", &br)
+    DllCall("gdiplus\GdipFillPath", "Ptr", gB, "Ptr", br, "Ptr", G.path)        ; the tinted glass
+    DllCall("gdiplus\GdipDeleteBrush", "Ptr", br)
+    DllCall("gdiplus\GdipResetClip", "Ptr", gB)
+}
+
+; The picture file decoded once (kept until the last glass window closes).
+GlassSrc(file) {
+    global GLASS_SRC
+    if (GLASS_SRC.file = file && GLASS_SRC.bmp)
+        return GLASS_SRC.bmp
+    GlassSrcFree()
+    src := 0
+    DllCall("gdiplus\GdipCreateBitmapFromFile", "WStr", file, "Ptr*", &src)
+    GLASS_SRC.file := file, GLASS_SRC.bmp := src
+    return src
+}
+GlassSrcFree() {
+    global GLASS_SRC
+    if GLASS_SRC.bmp
+        try DllCall("gdiplus\GdipDisposeImage", "Ptr", GLASS_SRC.bmp)
+    GLASS_SRC.bmp := 0, GLASS_SRC.file := ""
 }
 
 ; Frosted: keeps the frosted layer exactly behind the menu (moves, resizes,
@@ -11912,4 +13029,6 @@ if !toured && !skipMenu {
 } else if (CFG["startup"] = "On" && !skipMenu)
     ShowMenu()
 SetTimer(() => SelfCheck(), -4000)
-SetTimer(() => RecapCheck(), -3000)      ; the weekly / daily recap card (never during the tour)
+SetTimer(() => HolidayCheck(), -9000)     ; holiday heads-up card (waits for the recap card)
+SetTimer(() => HolidayCheck(), 3600000)   ; and again every hour (still once per day)
+SetTimer(() => RecapCheck(), -3000)    ; the weekly / daily recap card (never during the tour)

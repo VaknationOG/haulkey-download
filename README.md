@@ -53,7 +53,7 @@ details from the clipboard.
 |---|---|
 | Ctrl+Alt+R | Reply: "Received, thank you for hauling" |
 | Ctrl+Alt+E | Reply: "Received, thank you for the update" |
-| Ctrl+Alt+C | Reply: "Thank you for confirming…". Press **E** for empty or **O** for on site. Also opens the call card, which walks you through check → ask → done, with Enter to reply. |
+| Ctrl+Alt+C | Reply: "Thank you for confirming…". Press **E** for empty or **O** for on site. Also opens the call card, which walks you through check → ask → done, with Enter to reply. It also shows weather chips (top right) for pickup and delivery when it is bad; off in Settings. |
 | Ctrl+Alt+N | Reply: couldn't reach you, please call my direct number |
 
 ### Requests
