@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Changed:** the call card's *Highway ↗* button opens Highway in a new tab
+  of the browser Front runs in (Edge), not your default browser.
+- **Changed:** Fill our system (Ctrl+Alt+V) on a driver-empty update now always
+  ticks Same as Booked Information (the "Same as booked" switch on the call
+  card is gone). After the form autofills, it checks driver, phone, tractor,
+  trailer and equipment against the call card and fixes only the ones that
+  differ. It also ticks the "confirmed special services" box, and scrolls down
+  to the driver fields and Additional Information so the note lands there.
+- **Changed:** the call card has no Booked / Checked in buttons (or Ctrl+1 /
+  Ctrl+2) any more. The empty time decides: "Now" or a time that has already
+  passed means the driver is empty (like Checked in); a later time or no
+  time means booked. The Reply button now takes the full width.
+- **Changed:** the call note, when the pickup is not today, says where the
+  driver is and when the pickup is, for example "Driver is empty in
+  Springfield, IL, scheduled for pickup on Dec 8 at 08:00." (or "will be
+  empty ... on Dec 7 at 18:00, scheduled for pickup ..."). Same-day pickups
+  read as before.
+- **Fixed:** on the call card the "Now" link is capitalized, and the Driver
+  and Phone boxes line up with the Carrier phone and Carrier email boxes.
 - **Fixed:** the smart reply (Ctrl+Alt+R) now sees attached files like
   scan001.pdf or IMG_2231.jpg, and only reads the open conversation, not the
   inbox list. A file plus "POD", "delivered" or "signed" in the email now

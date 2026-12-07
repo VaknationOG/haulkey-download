@@ -9404,8 +9404,12 @@ CallFlow(raw) {
 }
 
 ; Note for our system (full sentences; anything not filled in is left out):
-;   Booked:     Driver will be empty in Plainfield, IN on Nov 12 at 00:00. ETA to pickup: 09:30.
-;   Checked in: Driver is empty and rolling to the pickup. ETA: 09:30.
+; The empty time decides (CardState): "Now" or a time already passed = driver is empty, else booked.
+;   Booked, pickup today:      Driver will be empty in Plainfield, IN on Nov 12 at 00:00. ETA to pickup: 09:30.
+;   Empty, pickup today:       Driver is empty and rolling to the pickup. ETA: 09:30.
+;   Empty, pickup NOT today:   Driver is empty in Plainfield, IN, scheduled for pickup on Dec 8 at 08:00.
+;   Booked, pickup NOT today:  Driver will be empty in Plainfield, IN on Dec 7 at 18:00, scheduled for pickup on Dec 8 at 08:00.
+;       (pickup time = the ETA if filled, else the appointment's earliest time; team: "Drivers are")
 ;               Truck #45, trailer #5321.
 ;               Driver is aware of the special requirements and the load notes.
 CallNote(d, c) {
@@ -9418,20 +9422,47 @@ CallNote(d, c) {
         sentences.Push("Confirmed with the carrier at " (cph != "" ? cph : cem) ".")
     team := c.HasProp("team") ? c.team : d.team
     Dr := team ? "Drivers" : "Driver", verb := team ? "are" : "is"
-    if (c.state = "on site") {                        ; checked in: "empty and rolling"
-        sentences.Push(Dr " " verb " empty and rolling to the pickup.")
-        if (c.eta != "")
-            sentences.Push("ETA: " c.eta ".")
+    pk := ""                                          ; pickup NOT today (pickup's zone): "Dec 8 at 08:00"
+    try {
+        pu := ApptInfo(d.pickup.when, d.pickup.city)
+        if IsObject(pu) {
+            t := CardTime(c.eta)                      ; the driver's ETA, else the appointment's earliest time
+            pd := (t.mins >= 0 && t.date != "") ? t.date : pu.date
+            if (pd != SubStr(ZoneNow(pu.zone), 1, 8)) {
+                hm := t.mins >= 0 ? Format("{:02}:{:02}", t.mins // 60, Mod(t.mins, 60))
+                    : FormatTime(DateAdd(pu.open, ZoneOffset(pu.zone), "Minutes"), "HH:mm")
+                pk := FormatTime(pd "000000", "MMM d") " at " hm
+            }
+        }
+    }
+    inCity := c.emptyCity != "" ? " in " c.emptyCity : ""
+    if (c.state = "on site") {                        ; driver is empty
+        if (pk != "")
+            sentences.Push(Dr " " verb " empty" inCity ", scheduled for pickup on " pk ".")
+        else {
+            sentences.Push(Dr " " verb " empty and rolling to the pickup.")
+            if (c.eta != "")
+                sentences.Push("ETA: " c.eta ".")
+        }
     } else {
         when := ""
-        if RegExMatch(c.emptyTime, "^(.*?)\s+(\d{1,2}:\d{2}.*)$", &m) && Trim(m[1]) != ""
+        et := CardTime(c.emptyTime)                          ; "12/07/2026 18:00 CT" -> on Dec 7 at 18:00 (no zone label)
+        if (et.mins >= 0 && et.date != "")
+            when := " on " FormatTime(et.date "000000", "MMM d") " at " Format("{:02}:{:02}", et.mins // 60, Mod(et.mins, 60))
+        else if (et.mins >= 0 && !RegExMatch(c.emptyTime, "[A-Za-z]{3}"))
+            when := " at " Format("{:02}:{:02}", et.mins // 60, Mod(et.mins, 60))
+        else if RegExMatch(c.emptyTime, "^(.*?)\s+(\d{1,2}:\d{2}.*)$", &m) && Trim(m[1]) != ""
             when := " on " Trim(m[1]) " at " m[2]            ; "Nov 12 00:00" -> on Nov 12 at 00:00
         else if (c.emptyTime != "")
             when := (RegExMatch(c.emptyTime, "^\d{1,2}:\d{2}") ? " at " : " on ") c.emptyTime
-        if (c.emptyCity != "" || when != "")
-            sentences.Push(Dr " will be empty" (c.emptyCity != "" ? " in " c.emptyCity : "") when ".")
-        if (c.eta != "")
-            sentences.Push("ETA to pickup: " c.eta ".")
+        if (pk != "")
+            sentences.Push(Dr " will be empty" inCity when ", scheduled for pickup on " pk ".")
+        else {
+            if (c.emptyCity != "" || when != "")
+                sentences.Push(Dr " will be empty" inCity when ".")
+            if (c.eta != "")
+                sentences.Push("ETA to pickup: " c.eta ".")
+        }
     }
     line := ""
     for x in sentences
@@ -9760,18 +9791,18 @@ CallCard(d) {
     g.AddText("x" (X + TW - 160) " y" y " w70 h24 Center +0x200 Background" UI_PANEL, "Copy L#").OnEvent("Click", CopyLNum)
     g.AddText("x" (X + TW - 84) " y" y " w84 h24 Center +0x200 Background" UI_PANEL, "Highway ↗").OnEvent("Click", OpenHighway)
     y += 32
+    bw2 := (TW - 90 - 12) // 2                            ; same x / widths as the driver + phone boxes below
     for j, f in [["cphone", "Carrier phone (who you called)"], ["cemail", "Carrier email"]] {
-        cx := X + (j - 1) * (half + 16)
+        cx := X + (j - 1) * (bw2 + 12)
         g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
-        g.AddText("x" cx " y" y " w" half, f[2])
+        g.AddText("x" cx " y" y " w" bw2, f[2])
         v := d.HasProp(f[1]) ? d.%f[1]% : ""
         g.SetFont("s11 w400 c" UI_TEXT, "Segoe UI")
-        e := g.AddEdit("x" cx " y" (y + 16) " w" half " r1 -E0x200 Background" (v = "" ? "" UI_TODO "" : UI_PANEL), v)
+        e := g.AddEdit("x" cx " y" (y + 16) " w" bw2 " r1 -E0x200 Background" (v = "" ? "" UI_TODO "" : UI_PANEL), v)
         e.OnEvent("Change", Tint)
         edits[f[1]] := e
     }
     y += 50
-    bw2 := (TW - 90 - 12) // 2
     for r in (d.team ? [["driver", "Driver 1", "phone", "Phone 1"], ["driver2", "Driver 2", "phone2", "Phone 2"]] : [["driver", "Driver", "phone", "Phone"]]) {
         for j in [1, 3] {
             cx := X + (j - 1) // 2 * (bw2 + 12)
@@ -9789,14 +9820,6 @@ CallCard(d) {
         }
         y += 50
     }
-    ; "Same as booked": Fill (Ctrl+Alt+V) ticks it and skips driver / tractor / trailer / equipment
-    st.samebooked := d.HasProp("samebooked") ? !!d.samebooked : true
-    g.SetFont("s9 w600 c" UI_TEXT, "Segoe UI")
-    sbBox := g.AddText("x" X " y" y " w150 h26 +0x200 Background" UI_PANEL, st.samebooked ? " ☑ Same as booked" : " ☐ Same as booked")
-    sbBox.OnEvent("Click", SameBookedSwitch)
-    g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
-    g.AddText("x" (X + 160) " y" (y + 5) " w" (TW - 160), "Checked in: Fill ticks it, the form fills driver, truck and trailer")
-    y += 32
     ; 2 · ASK: empty truck info and ETA; empty boxes are yours to fill (orange tint)
     g.AddText("x" X " y" y " w" TW " h1 Background" UI_PANEL)
     y += 10
@@ -9810,8 +9833,8 @@ CallCard(d) {
         g.AddText("x" cx " y" ey " w" (f[1] = "dhMiles" ? half - 115 : f[1] = "emptyTime" ? 82 : f[1] = "eta" ? 66 : half), f[2])
         if isDay {                                        ; day buttons: set the date, keep the time
             g.SetFont("s8 w700 c" UI_ACCENT, "Segoe UI")
-            if (f[1] = "emptyTime")                       ; "now" link: current CT time
-                g.AddText("x" (cx + 84) " y" ey " w32", "now").OnEvent("Click", NowClick)
+            if (f[1] = "emptyTime")                       ; "Now" link: current CT time
+                g.AddText("x" (cx + 84) " y" ey " w32", "Now").OnEvent("Click", NowClick)
             else                                          ; "Calc ETA": empty time + miles at 50 mph
                 g.AddText("x" (cx + 68) " y" ey " w52", "Calc ETA").OnEvent("Click", CalcEta)
             dx := cx + half - 164
@@ -9848,23 +9871,18 @@ CallCard(d) {
     ; status, then reply + copy note
     g.AddText("x" X " y" y " w" TW " h1 Background" UI_PANEL)
     y += 10
-    g.SetFont("s10 w700", "Segoe UI")
-    bE := g.AddText("x" X " y" y " w110 h34 Center +0x200", "Booked")
-    bO := g.AddText("x" (X + 116) " y" y " w110 h34 Center +0x200", "Checked in")
-    bE.OnEvent("Click", (*) => SetState("empty")), bO.OnEvent("Click", (*) => SetState("on site"))
     g.SetFont("s10 w600 cFFFFFF", "Segoe UI")
-    g.AddText("x" (X + 240) " y" y " w" (TW - 240) " h34 Center +0x200 Background" UI_ACCENT, "Reply + copy note   (Enter)").OnEvent("Click", Compose)
+    g.AddText("x" X " y" y " w" TW " h34 Center +0x200 Background" UI_ACCENT, "Reply + copy note   (Enter)").OnEvent("Click", Compose)
     y += 42
     g.SetFont("s9 w400 c" UI_WARN "", "Segoe UI")
     note := g.AddText("x" X " y" y " w" TW " h18", "")
     y += 24
     g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
-    g.AddText("x" X " y" y " w" TW, "Enter = reply + copy note  ·  Ctrl+1 Booked  ·  Ctrl+2 Checked in  ·  Esc close")
+    g.AddText("x" X " y" y " w" TW, "Enter = reply + copy note  ·  Esc close  ·  Empty time Now / passed = on site")
     g.AddButton("x-200 y-200 w10 h10 Default").OnEvent("Click", Compose)
     g.OnEvent("Escape", (*) => (Grabbed(), g.Destroy()))
     g.OnEvent("Close", (*) => (Grabbed(), g.Destroy()))
     H := y + 36
-    Paint()
     RuleCheck()
     try DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", g.Hwnd, "UInt", 20, "Int*", 1, "UInt", 4)   ; dark title bar
     FrontScreen(&l, &t, &r, &b)
@@ -9873,10 +9891,6 @@ CallCard(d) {
     dh := g.Hwnd
     g.Show("x" x0 " y" y0 " w" W " h" H)
     GlassPopup(g)                                        ; glass theme: see-through like the menu
-    HotIfWinActive("ahk_id " dh)                         ; Ctrl+1 / Ctrl+2 only while the card is active
-    Hotkey("^1", (*) => SetState("empty"), "On")
-    Hotkey("^2", (*) => SetState("on site"), "On")
-    HotIfWinActive()
     if (CFG["weather"] = "On") {                         ; weather chips: async, fills in when it arrives
         try WeatherFetch(d.pickup, WxShow.Bind(wxP, dh, "pickup"))
         try WeatherFetch(d.drop, WxShow.Bind(wxD, dh, "delivery"))
@@ -9889,15 +9903,10 @@ CallCard(d) {
         }
     focusEdit.Focus()
     ModalWait(dh)
-    HotIfWinActive("ahk_id " dh)                         ; Ctrl+1 / Ctrl+2 were only for this card
-    try Hotkey("^1", "Off")
-    try Hotkey("^2", "Off")
-    HotIfWinActive()
     if st.reopen {                                    ; team switched: same card with the other layout
         for f in ["driver", "phone", "driver2", "phone2", "truck", "trailer", "emptyCity", "emptyTime", "eta", "dhMiles", "cphone", "cemail"]
             if st.HasProp(f)
                 d.%f% := st.%f%
-        d.samebooked := st.samebooked
         d.team := !d.team, d.status := st.state
         try IniWrite(d.team ? "1" : "0", INI_FILE, "call_" d.load, "team")
         return CallCard(d)
@@ -9908,11 +9917,6 @@ CallCard(d) {
         Grabbed()
         st.reopen := true
         g.Destroy()
-    }
-
-    SameBookedSwitch(*) {
-        st.samebooked := !st.samebooked
-        sbBox.Value := st.samebooked ? " ☑ Same as booked" : " ☐ Same as booked"
     }
 
     Tint(ctl, *) {
@@ -9951,13 +9955,7 @@ CallCard(d) {
         Tint(box)
         RuleCheck()
     }
-    SetState(v) {
-        st.state := v
-        note.Value := ""
-        Paint()
-        RuleCheck()                                    ; checked in = empty now
-    }
-    ; "now" link: the empty time = the current time (CT) in the card's date format
+    ; "Now" link: the empty time = the current time (CT) in the card's date format
     NowClick(*) {
         box := edits["emptyTime"]
         box.Value := NowStamp()
@@ -9970,9 +9968,9 @@ CallCard(d) {
         if (eTxt = "")
             eTxt := "now"
         tc := ""
-        try tc := TripCheck(d, edits["emptyCity"].Value, eTxt, "", edits["dhMiles"].Value, st.team, true)
+        try tc := TripCheck(d, edits["emptyCity"].Value, eTxt, "", edits["dhMiles"].Value, st.team)
         eArg := IsObject(tc) && tc.eLocal != "" ? tc.eLocal : eTxt
-        chk := DeadheadCheck(edits["dhMiles"].Value, eArg, "", true, st.team)
+        chk := DeadheadCheck(edits["dhMiles"].Value, eArg, "", st.team)
         if (chk.eta = "") {                              ; no miles / no empty time / over a day: show the check text
             rule.Value := chk.text
             return
@@ -10087,7 +10085,7 @@ CallCard(d) {
         isAuto := (st.autoEta != "" && cur = st.autoEta)       ; the ETA box still holds our estimate
         ; an estimate is re-worked from empty time + miles (as if the box were empty)
         try tc := TripCheck(d, edits["emptyCity"].Value, edits["emptyTime"].Value, isAuto ? "" : edits["eta"].Value
-                          , edits["dhMiles"].Value, st.team, st.state = "on site")
+                          , edits["dhMiles"].Value, st.team)
         if (IsObject(tc) && !st.inAuto) {
             ; fill an empty box once; if you delete our estimate it stays empty
             if (tc.estEta != "" && ((cur = "" && st.autoEta = "") || isAuto) && tc.estEta != cur) {
@@ -10111,7 +10109,7 @@ CallCard(d) {
         ; 50 mph line: same dates and zone as the trip check when it could work them out
         eArg := IsObject(tc) && tc.eLocal != "" ? tc.eLocal : edits["emptyTime"].Value
         tArg := IsObject(tc) && tc.etaLocal != "" ? tc.etaLocal : edits["eta"].Value
-        chk := DeadheadCheck(edits["dhMiles"].Value, eArg, tArg, st.state = "on site", st.team)
+        chk := DeadheadCheck(edits["dhMiles"].Value, eArg, tArg, st.team)
         try {
             ; one line: the arrival time, with a notice when something is wrong
             showEarliest := false
@@ -10178,9 +10176,17 @@ CallCard(d) {
     OpenHighway(*) {
         if (d.carrier != "")
             A_Clipboard := d.carrier
-        try Run(HIGHWAY_URL)
-        catch
-            return ShowNote("Couldn't open Highway", UI_WARN)
+        ; new tab in the same browser Front runs in (Edge), not the default browser
+        exe := ""
+        try exe := WinGetProcessPath("ahk_id " ((IsSet(EDGE_WIN) && EDGE_WIN && WinExist("ahk_id " EDGE_WIN)) ? EDGE_WIN : WinExist("ahk_exe msedge.exe")))
+        if (exe = "" || !RegExMatch(exe, "i)\\(msedge|chrome|firefox|brave)\.exe$"))
+            exe := "msedge.exe"
+        try Run('"' exe '" "' HIGHWAY_URL '"')
+        catch {
+            try Run(HIGHWAY_URL)
+            catch
+                return ShowNote("Couldn't open Highway", UI_WARN)
+        }
         ShowNote(d.carrier != "" ? "Carrier name copied - paste it into Highway's search" : "No carrier name on this load", d.carrier != "" ? UI_GOOD : UI_WARN)
     }
     ShowNote(txt, col) {
@@ -10195,17 +10201,11 @@ CallCard(d) {
             RuleCheck()
         }
     }
-    Paint() {
-        for pair in [[bE, "empty"], [bO, "on site"]] {
-            on := (st.state = pair[2])
-            pair[1].Opt(on ? "Background" UI_ACCENT " cFFFFFF" : "Background" UI_PANEL " c" UI_DIM)
-            pair[1].Redraw()
-        }
-    }
     Grabbed() {
         try EtaPlus(edits["eta"])                     ; "+2" + Enter: convert it before saving
         for k, e in edits
             st.%k% := Trim(e.Value)
+        st.state := CardState(st.emptyTime, st.emptyCity)   ; Now / time already passed = on site, later or blank = Booked
         if IsNowTxt(st.emptyTime)
             st.emptyTime := NowStamp()                ; "now" -> the real time, for the note and for Fill
         st.phone := NicePhone(st.phone)
@@ -10215,8 +10215,6 @@ CallCard(d) {
         SaveCall(d, st)                               ; never lose what was typed
     }
     Compose(*) {
-        if (st.state = "")
-            return note.Value := "Pick Booked or Checked in first"
         Grabbed()
         st.ok := true
         g.Destroy()
@@ -10247,7 +10245,6 @@ SaveCall(d, c) {
         IniWrite(c.HasProp("state") ? c.state : d.status, INI_FILE, "lastcall", "state")       ; "on site" = checked in, driver empty
         IniWrite(d.HasProp("equipment") ? d.equipment : "", INI_FILE, "lastcall", "equipment")
         IniWrite((c.HasProp("team") ? c.team : d.team) ? "1" : "0", INI_FILE, "lastcall", "team")
-        IniWrite((c.HasProp("samebooked") ? c.samebooked : true) ? "1" : "0", INI_FILE, "lastcall", "samebooked")
         IniWrite(StrReplace(CallNote(d, c), "`r`n", "\n"), INI_FILE, "lastcall", "note")
     }
 }
@@ -10277,16 +10274,15 @@ PruneCalls() {
 ; =====================================================================
 ;  FILL OUR SYSTEM  (Ctrl+Alt+V, works in any window)
 ;  Two paths, from the last call card:
-;  Checked in (driver is empty): goes straight to Updates (key 4), no Carrier
+;  Driver empty (card state "on site": empty time Now or already passed): goes straight to Updates (key 4), no Carrier
 ;     Information edit. Update Type = Status Update - Checked In,
 ;     ticks Driver Empty, Contact Method = Phone, Contact Person, empty date /
 ;     time / city, Additional Information = note.
-;     "Same as booked" switch on the call card (lastcall samebooked, default on):
-;       on  -> ticks Same as Booked Information; if that worked, driver, phone,
-;              tractor, trailer and equipment are skipped (the form autofills them),
-;              otherwise they are filled as a fallback.
-;       off -> leaves Same as Booked alone (tells you to untick it if it is on),
-;              fills driver, phone, tractor, trailer and the equipment pick.
+;     Always ticks Same as Booked Information, waits for the form to autofill, then
+;     checks driver, phone, tractor, trailer and equipment against the card and
+;     fixes only the ones that differ (all of them if the tick didn't work).
+;     Also ticks the "confirmed special services" box, and scrolls down to the
+;     driver fields and Additional Information (offscreen boxes can't be found).
 ;  Otherwise (Carrier Information tab open): EDIT, Driver 1 Name / Phone,
 ;     Tractor and Trailer (each box found by its label); asks you, then SAVE.
 ;     Then key 4 (Updates), Update Type = Update Requested, Contact Method =
@@ -10296,8 +10292,8 @@ PruneCalls() {
 ; =====================================================================
 FillSystem() {
     c := Map()
-    for f in ["load", "driver", "phone", "driver2", "phone2", "team", "truck", "trailer", "note", "state", "emptyCity", "emptyTime", "equipment", "samebooked"]
-        c[f] := IniRead(INI_FILE, "lastcall", f, f = "samebooked" ? "1" : "")
+    for f in ["load", "driver", "phone", "driver2", "phone2", "team", "truck", "trailer", "note", "state", "emptyCity", "emptyTime", "equipment"]
+        c[f] := IniRead(INI_FILE, "lastcall", f, "")
     if (c["team"] != "1")
         c["driver2"] := "", c["phone2"] := ""
     if (c["driver"] c["phone"] c["truck"] c["trailer"] = "")
@@ -10355,7 +10351,7 @@ FillSystem() {
     pre := empty ? "" : "Saved. "
 
     ; 2) Updates (key 4). Two kinds:
-    ;    driver is empty (card: Checked in) -> Status Update - Checked In,
+    ;    driver is empty (card state "on site") -> Status Update - Checked In,
     ;        ticks Driver Empty and Same as Booked Information, Phone, empty date / time / city, driver info, additional information
     ;    otherwise -> Update Requested, Phone, Dispatcher, Current Status = Awaiting Response
     OPT := [50007, 50011, 50020, 50000, 50026]                 ; list item / menu item / text / button / group
@@ -10382,15 +10378,12 @@ FillSystem() {
         else if (tk != 1)
             missed.Push("Driver Empty")
         Sleep(300)
-        if (c["samebooked"] != "0") {
-            tk := UiaTick("i)Same\s*as\s*Booked")
-            sameBooked := (tk = 1)                             ; unsure tick: fill driver, truck, trailer, equipment too
-            if (tk = 0 || tk = -1)
-                missed.Push("Same as Booked Information")
-            else if (tk = 2)
-                missed.Push("check Same as Booked is ticked")
-        } else if (UiaReadTick("i)Same\s*as\s*Booked") = 1)    ; card says not same as booked, but the form has it on
-            missed.Push("untick Same As Booked")
+        tk := UiaTick("i)Same\s*as\s*Booked")                  ; always ticked: the form autofills, we check it below
+        sameBooked := (tk = 1)                                 ; not ticked for sure: fill every driver field
+        if (tk = 0 || tk = -1)
+            missed.Push("Same as Booked Information")
+        else if (tk = 2)
+            missed.Push("check Same as Booked is ticked")
         Sleep(300)
     } else {
         if !UiaClickWait("i)^Update\s*Requested$", OPT, "", 2500)
@@ -10415,14 +10408,9 @@ FillSystem() {
                   , ["i)^(Empty\s*)?Date\b", when.date], ["i)^(Empty\s*)?Time\b", when.time]
                   ])
             missed.Push(rx)
-        ; driver, phone, tractor, trailer: skipped when Same as Booked ticked (the form autofills them)
-        if !sameBooked {
-            for rx in FormFillMany([["i)^Driver\s*1?\s*Name\b", c["driver"]], ["i)^Driver\s*1?\s*Phone\b", phone]
-                      , ["i)^Tractor\s*Number\b", c["truck"]], ["i)^Trailer\s*Number\b", c["trailer"]]])
-                missed.Push(rx)
-        }
         ; Empty City is a type-ahead box: type it, wait, then pick the suggestion from the list
         if (c["emptyCity"] != "") {
+            UiaScrollTo("i)^Empty\s*(City|Location)", [50020, 50004, 50003, 50030])
             for rx in FormFillMany([["i)^Empty\s*(City|Location)", c["emptyCity"]]])
                 missed.Push(rx)
             Sleep(3000)                                        ; suggestions take a few seconds
@@ -10433,23 +10421,33 @@ FillSystem() {
                 missed.Push("Empty City (pick from the list)")
             Sleep(600)
         }
-        ; equipment only when Same as Booked didn't tick (booked equipment covers it otherwise)
-        ; it is a dropdown: open it, pick the option (typing doesn't work)
-        if (!sameBooked && Trim(c["equipment"]) != "") {
-            if UiaClickWait("i)^Equipment", [50020], "below", 2500) {
-                Sleep(500)                                     ; let the list settle before picking
-                eqText := Trim(c["equipment"])
-                eqWord := StrSplit(eqText, " ")[1]
-                eqEsc := RegExReplace(eqText, "([\\.*?+\[\](){}|^$])", "\$1")
-                wordEsc := RegExReplace(eqWord, "([\\.*?+\[\](){}|^$])", "\$1")
-                ; only list / menu items: booked-equipment text elsewhere can match too
-                if !(UiaClickWait("i)^" eqEsc "$", [50007, 50011], "", 1500) || UiaClickWait("i)^" wordEsc, [50007, 50011], "", 1000)) {
-                    missed.Push("Equipment (pick from the list)")
-                }
-                Sleep(600)
-            } else
-                missed.Push("Equipment")
+        ; "I have confirmed the special services" box under the empty date / time: always ticked
+        SSRX := "i)confirm.*special\s*services|special\s*services.*confirm"
+        UiaScrollTo(SSRX, [50002, 50013, 50020])
+        tk := UiaTick(SSRX)
+        if (tk = 2)
+            missed.Push("check confirmed special services is ticked")
+        else if (tk != 1)
+            missed.Push("tick confirmed special services")
+        Sleep(300)
+        ; Same as Booked autofilled driver, phone, tractor, trailer, equipment: give it time,
+        ; then check each against the card and only fix the ones that differ
+        ; (everything is filled when the Same as Booked tick didn't work)
+        Sleep(1800)
+        changed := []
+        FormCheckFill("i)^Driver\s*1?\s*Name\b", c["driver"], "text", "Driver 1 Name", !sameBooked, changed, missed)
+        FormCheckFill("i)^Driver\s*1?\s*Phone\b", phone, "phone", "Driver 1 Phone", !sameBooked, changed, missed)
+        if (c["team"] = "1") {
+            FormCheckFill("i)^Driver\s*2\s*Name\b", c["driver2"], "text", "Driver 2 Name", !sameBooked, changed, missed)
+            FormCheckFill("i)^Driver\s*2\s*Phone\b", phone2, "phone", "Driver 2 Phone", !sameBooked, changed, missed)
         }
+        FormCheckFill("i)^Tractor\s*Number\b", c["truck"], "text", "Tractor Number", !sameBooked, changed, missed)
+        FormCheckFill("i)^Trailer\s*Number\b", c["trailer"], "text", "Trailer Number", !sameBooked, changed, missed)
+        FormCheckFill("i)^Equipment", c["equipment"], "equip", "Equipment", !sameBooked, changed, missed)
+        chTxt := ""
+        for nm in changed
+            chTxt .= (chTxt = "" ? "" : ", ") nm
+        Log("fill: fields changed after Same as Booked: " (chTxt = "" ? "none" : chTxt))
         ; (Flag Load: skipped on purpose)
     } else {
         for rx in FormFillMany([["i)^Contact\s*Person", "Dispatcher"]])
@@ -10464,9 +10462,11 @@ FillSystem() {
         } else
             missed.Push("Current Status")
     }
+    ; Additional Information is at the bottom of the form: scroll to it first (offscreen boxes can't be found)
+    UiaScrollTo("i)^Additional\s*Information", [50020, 50004, 50030, 50003])
     for rx in FormFillMany([["i)^Additional\s*Information", note]])
         missed.Push(rx)
-    msg := (empty ? "Driver empty update filled in." : "Update requested filled in.") " Check it and press Save."
+    msg :=(empty ? "Driver empty update filled in." : "Update requested filled in.") " Check it and press Save."
     if missed.Length {
         lst := ""
         for m2 in missed
@@ -10624,6 +10624,283 @@ FormBoxFocused(b, n) {
     return false
 }
 
+; ---------- check a form box against the card, fix it only if it differs ----------
+; Scrolls to the box, reads what the form shows (after Same as Booked autofilled it),
+; and types (or picks, for kind "equip") the card value when it is non-blank and
+; different. force = skip the check and fill. Field names (no values) go to changed.
+FormCheckFill(rx, want, kind, label, force, changed, missed) {
+    if (Trim(want) = "")
+        return
+    UiaScrollTo(rx, [50020, 50004, 50003, 50030])
+    if !force {
+        cur := FormReadValue(rx)
+        if cur.ok {
+            a := FormNorm(cur.v, kind), b := FormNorm(want, kind)
+            if (kind = "equip" ? (a != "" && (InStr(a, b) || InStr(b, a))) : (a = b)) {
+                Log("fill: " label " already matches the card")
+                return
+            }
+        }                                                    ; unreadable: filling it is harmless
+    }
+    if (kind = "equip") {
+        if !EquipPick(want)
+            missed.Push("Equipment (pick from the list)")
+        else
+            changed.Push(label)
+        return
+    }
+    if FormFillMany([[rx, want]]).Length
+        missed.Push(label)
+    else
+        changed.Push(label)
+}
+; Same-value test: phones by digits only (leading 1 dropped), else trimmed + case-insensitive
+FormNorm(s, kind) {
+    s := Trim(s)
+    if (kind = "phone") {
+        d := RegExReplace(s, "\D")
+        return (StrLen(d) = 11 && SubStr(d, 1, 1) = "1") ? SubStr(d, 2) : d
+    }
+    return StrLower(RegExReplace(s, "\s+", " "))
+}
+; What the box under label rx shows now: {ok, v}. Reads the box's ValuePattern (10002);
+; else the text shown inside it, or (dropdowns) the text right under the label.
+FormReadValue(rx) {
+    static uia := 0
+    res := {ok: false, v: ""}
+    labels := [], boxes := [], texts := []
+    try {
+        if !uia
+            uia := ComObject("{ff48dba4-60ef-4201-aa87-54103eef594e}", "{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}")
+        root := 0
+        ComCall(6, uia, "ptr", WinExist("A"), "ptr*", &root)
+        for typ in [50020, 50026, 50025]
+            for it in UiaList(uia, root, typ)
+                labels.Push(it)
+        for typ in [50004, 50003, 50030]
+            for it in UiaList(uia, root, typ)
+                boxes.Push(it)
+        for it in UiaList(uia, root, 50020)
+            texts.Push(it)
+        ObjRelease(root)
+    }
+    k := A_ScreenDPI / 96
+    bx := FormFindBox(labels, boxes, rx, k)
+    if IsObject(bx) {
+        try {
+            pat := 0, bs := 0
+            ComCall(16, bx.el, "int", 10002, "ptr*", &pat)   ; ValuePattern
+            if pat {
+                ComCall(4, pat, "ptr*", &bs)                 ; get_CurrentValue
+                res.v := bs ? StrGet(bs) : ""
+                if bs
+                    DllCall("OleAut32\SysFreeString", "ptr", bs)
+                ObjRelease(pat)
+                res.ok := true
+            }
+        }
+        if (!res.ok || Trim(res.v) = "")
+            for t in texts
+                if ((t.l + t.r) // 2 >= bx.l && (t.l + t.r) // 2 <= bx.r && (t.t + t.b) // 2 >= bx.t && (t.t + t.b) // 2 <= bx.b
+                    && Trim(t.name) != "" && !RegExMatch(t.name, rx)) {
+                    res.v := t.name, res.ok := true
+                    break
+                }
+    } else {
+        lab := ""
+        for l in labels
+            if RegExMatch(l.name, rx) {
+                lab := l
+                break
+            }
+        if IsObject(lab) {
+            gapBest := 99999
+            for t in texts {
+                gap := t.t - lab.b
+                if (gap >= -6 && gap < 120 * k && Abs(t.l - lab.l) < 80 * k && gap < gapBest && Trim(t.name) != "" && !RegExMatch(t.name, rx))
+                    res.v := t.name, res.ok := true, gapBest := gap
+            }
+        }
+    }
+    for l in labels
+        try ObjRelease(l.el)
+    for b in boxes
+        try ObjRelease(b.el)
+    for t in texts
+        try ObjRelease(t.el)
+    Log("fill: read " (res.ok ? "ok" : "unreadable") " for " rx)
+    return res
+}
+; Picks the equipment from the dropdown (typing doesn't work): open it, click the option.
+EquipPick(eqText) {
+    eqText := Trim(eqText)
+    if !UiaClickWait("i)^Equipment", [50020], "below", 2500)
+        return false
+    Sleep(500)                                               ; let the list settle before picking
+    eqWord := StrSplit(eqText, " ")[1]
+    eqEsc := RegExReplace(eqText, "([\\.*?+\[\](){}|^$])", "\$1")
+    wordEsc := RegExReplace(eqWord, "([\\.*?+\[\](){}|^$])", "\$1")
+    ; only list / menu items: booked-equipment text elsewhere can match too
+    ok := UiaClickWait("i)^" eqEsc "$", [50007, 50011], "", 1500) || UiaClickWait("i)^" wordEsc, [50007, 50011], "", 1000)
+    Sleep(600)
+    return ok
+}
+
+; ---------- scrolling the form (offscreen elements are invisible to the fill) ----------
+; Brings the first element whose name matches rx into view (and a bit past it, so the box
+; under a label is on screen too). Tries UIA ScrollIntoView / focus first, then the mouse
+; wheel over the form (no clicks). Returns true when it is on screen afterwards.
+UiaScrollTo(rx, types) {
+    k := A_ScreenDPI / 96
+    moved := false, nudged := false
+    Loop 7 {
+        st := UiaLocate(rx, types, &offEl, &bot)
+        if (st = 0)
+            return false
+        if (st = 1) {
+            ; visible: still too near the bottom edge for the box under it? nudge two notches
+            wb := 0
+            try {
+                WinGetPos(, &wy, , &wh, "A")
+                wb := wy + wh
+            }
+            if (!nudged && wb && bot > wb - Round(220 * k)) {
+                nudged := true, moved := true
+                UiaWheel(2)
+                Sleep(500)
+                continue
+            }
+            if moved
+                Sleep(700)
+            return true
+        }
+        moved := true
+        if (A_Index = 1) {
+            done := false
+            pat := 0
+            try {
+                ComCall(16, offEl, "int", 10017, "ptr*", &pat)   ; ScrollItemPattern
+                if pat {
+                    ComCall(3, pat)                          ; ScrollIntoView
+                    done := true
+                }
+            } catch {
+            } finally {
+                if pat
+                    ObjRelease(pat)
+            }
+            if !done
+                try ComCall(3, offEl)                        ; SetFocus scrolls a focusable box into view
+            ObjRelease(offEl)
+            Sleep(700)
+            continue
+        }
+        ObjRelease(offEl)
+        UiaWheel(3)
+        Sleep(500)
+    }
+    Sleep(700)
+    return false
+}
+; 0 = no element matches, 1 = one is on screen (bot = its bottom edge), 2 = only offscreen ones
+; (offEl = the first of them, caller releases it).
+UiaLocate(rx, types, &offEl, &bot) {
+    static uia := 0
+    offEl := 0, bot := 0, vis := false
+    root := 0, cond := 0, arr := 0, e := 0, keep := false
+    try {
+        if !uia
+            uia := ComObject("{ff48dba4-60ef-4201-aa87-54103eef594e}", "{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}")
+        ComCall(6, uia, "ptr", WinExist("A"), "ptr*", &root)
+        for typ in types {
+            v := Buffer(24, 0), n := 0
+            NumPut("ushort", 3, v, 0), NumPut("int", typ, v, 8)
+            ComCall(23, uia, "int", 30003, "ptr", v, "ptr*", &cond)
+            ComCall(6, root, "int", 4, "ptr", cond, "ptr*", &arr)
+            ComCall(3, arr, "int*", &n)
+            Loop Min(n, 800) {
+                e := 0, b := 0, nm := "", off := 0, keep := false
+                ComCall(4, arr, "int", A_Index - 1, "ptr*", &e)
+                try {
+                    ComCall(23, e, "ptr*", &b)
+                    nm := b ? Trim(StrGet(b), " `t*") : ""
+                    if b
+                        DllCall("OleAut32\SysFreeString", "ptr", b)
+                    ComCall(38, e, "int*", &off)             ; IsOffscreen
+                }
+                if (nm != "" && RegExMatch(nm, rx)) {
+                    if !off {
+                        if !vis {
+                            r := Buffer(16, 0)
+                            try ComCall(43, e, "ptr", r)
+                            bot := NumGet(r, 12, "Int")
+                        }
+                        vis := true
+                    } else if !offEl
+                        offEl := e, keep := true
+                }
+                if !keep
+                    ObjRelease(e)
+                e := 0
+            }
+            ObjRelease(arr), ObjRelease(cond)
+            arr := 0, cond := 0
+            if vis
+                break
+        }
+    } catch {
+    } finally {
+        if (e && !keep)
+            ObjRelease(e)
+        if arr
+            ObjRelease(arr)
+        if cond
+            ObjRelease(cond)
+        if root
+            ObjRelease(root)
+    }
+    if vis {
+        if offEl
+            ObjRelease(offEl), offEl := 0
+        return 1
+    }
+    return offEl ? 2 : 0
+}
+; Mouse wheel down over the form (no clicks): the mouse goes next to the Update Type label
+; (plain text), else the right-middle of the window, then back where it was.
+UiaWheel(n := 3) {
+    static uia := 0
+    x := 0, y := 0, lx := 0, ly := 0, root := 0
+    try {
+        if !uia
+            uia := ComObject("{ff48dba4-60ef-4201-aa87-54103eef594e}", "{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}")
+        ComCall(6, uia, "ptr", WinExist("A"), "ptr*", &root)
+        for it in UiaList(uia, root, 50020) {
+            if (!x && RegExMatch(it.name, "i)^Update\s*Type"))
+                x := it.l + Round(60 * A_ScreenDPI / 96), y := (it.t + it.b) // 2
+            if (it.name != "" && it.r - it.l < 400 * A_ScreenDPI / 96)   ; a short label: its column is the form's
+                lx := it.l + Round(10 * A_ScreenDPI / 96), ly := (it.t + it.b) // 2
+            ObjRelease(it.el)
+        }
+    } catch {
+    } finally {
+        if root
+            ObjRelease(root)
+    }
+    if (!x && lx)                                            ; the form's left label column: blank, no controls
+        x := lx, y := ly
+    if !x {
+        WinGetPos(&wx, &wy, &ww, &wh, "A")
+        x := wx + ww * 3 // 4, y := wy + wh // 2
+    }
+    mx := CursorX(), my := CursorY()
+    DllCall("SetCursorPos", "Int", x, "Int", y)
+    Sleep(80)
+    Send("{WheelDown " n "}")
+    Sleep(150)
+    DllCall("SetCursorPos", "Int", mx, "Int", my)
+}
+
 ; ---------- 50 miles per hour check (call card) ----------
 DH_MPH := 50            ; our rule: a driver covers 50 miles in 1 hour
 DH_SLACK := 15          ; minutes of leeway before it counts as "doesn't add up"
@@ -10646,16 +10923,13 @@ SameCity(a, b) {
 
 ; miles to pickup + empty time + ETA -> {level: ok/warn/bad/"", text, eta}
 ; (eta = what the ETA would be at 50 mph, offered when the ETA box is empty)
-DeadheadCheck(milesTxt, emptyTxt, etaTxt, emptyNow := false, team := false) {
+DeadheadCheck(milesTxt, emptyTxt, etaTxt, team := false) {
     mi := RegExReplace(milesTxt, "[^\d.]")
     if (mi = "" || !IsNumber(mi))                          ; 0 is valid (already at the pickup city)
         return {level: "", text: "Miles to pickup: Open map, then type the miles here → checked at " DH_MPH " mph", eta: ""}
     brk := team ? 0 : Max(0, Ceil(mi / DH_MPH / HOS_DRIVE) - 1)
     need := DeadheadMins(mi, team)
     e := CardTime(emptyTxt)
-    if (e.mins < 0 && emptyNow) {                          ; checked in, no time typed: empty now (CT)
-        now := ZoneNow("CT"), e := {date: SubStr(now, 1, 8), mins: SubStr(now, 9, 2) * 60 + SubStr(now, 11, 2)}
-    }
     needTxt := Round(mi) " mi ÷ " DH_MPH " = " HrsMin(need - brk * HOS_BREAK * 60) (brk ? " + " brk " × " HOS_BREAK " hr break" : "")
     if (mi + 0 = 0)
         needTxt := "0 mi (same city) = 0 min"
@@ -10736,7 +11010,7 @@ ApptInfo(when, place) {
 
 ; Can the driver make the pickup window and the delivery appointment?
 ; -> {pu, puLevel, del, delLevel}  (level: ok / warn / bad / "")
-TripCheck(d, emptyCity, emptyTxt, etaTxt, dhTxt, team, emptyNow := false) {
+TripCheck(d, emptyCity, emptyTxt, etaTxt, dhTxt, team) {
     ; eLocal / etaLocal: empty time and ETA in the pickup's zone with dates, for the 50 mph line
     res := {pu: "", puLevel: "", del: "", delLevel: "", eLocal: "", etaLocal: "", estEta: ""
         , arrTxt: "", late: 0, closeTxt: "", askTxt: "", soonestTxt: "", soonestHM: "", miles: ""
@@ -10759,8 +11033,7 @@ TripCheck(d, emptyCity, emptyTxt, etaTxt, dhTxt, team, emptyNow := false) {
         if (ez = "")
             ez := pu.zone
         eUtc := LocalToUtc(e.date != "" ? e.date : SubStr(ZoneNow(ez), 1, 8), e.mins, ez)      ; no date: today
-    } else if emptyNow
-        eUtc := A_NowUTC
+    }
     if (eUtc != "")
         res.eLocal := FormatTime(DateAdd(eUtc, ZoneOffset(pu.zone), "Minutes"), "MM/dd/yyyy HH:mm")
     arr := "", how := ""                                ; arrival at the pickup
@@ -10835,11 +11108,30 @@ TripCheck(d, emptyCity, emptyTxt, etaTxt, dhTxt, team, emptyNow := false) {
     return res
 }
 
-; "now" typed as a time: "now", "Now", "empty now", "now CT"
+; "Now" typed as a time: "now", "Now", "empty now", "now CT"
 IsNowTxt(txt) => RegExMatch(txt, "i)^\s*(?:empty\s+)?now\b(?:\s+[ECMP][SD]?T)?\s*$")
 
+; Card state from the empty time: "Now" or a time that has already passed = "on site"
+; (driver is empty); a later time or no time = "empty" (booked, will be empty).
+CardState(emptyTxt, emptyCity) {
+    if IsNowTxt(emptyTxt)
+        return "on site"
+    e := CardTime(emptyTxt)
+    if (e.mins < 0)
+        return "empty"
+    ez := ZoneLabel(emptyTxt)
+    if (ez = "")
+        ez := PlaceZone(emptyCity)
+    if (ez = "")
+        ez := "CT"
+    nw := ZoneNow(ez)
+    day := e.date != "" ? e.date : SubStr(nw, 1, 8)
+    return DateDiff(day Format("{:02}{:02}00", e.mins // 60, Mod(e.mins, 60)), nw, "Minutes") <= 0 ? "on site" : "empty"
+}
+
 ; The current time, CT, in the card's date format: "12/03/2026 14:35"
-NowStamp() => FormatTime(ZoneNow("CT"), "MM/dd/yyyy HH:mm")
+; The " CT" label keeps it unambiguous: every reader (CardState, TripCheck, Fill) sees CT, not the empty city's zone.
+NowStamp() => FormatTime(ZoneNow("CT"), "MM/dd/yyyy HH:mm") " CT"
 
 ; "Nov 23 08:00", "11/23/26 0800", "8:00 PM" -> {date: "yyyyMMdd" or "", mins: minutes or -1}
 CardTime(txt) {
@@ -10881,12 +11173,12 @@ UrlEnc(str) {
 }
 
 ; "Nov 23 08:00", "11/23 0800", "8:00" ... -> {date: "11/23/2026", time: "08:00"}.
-; Nothing typed on the card (checked in = empty now): today, now (CT).
+; Nothing typed on the card: today, now (CT).
 EmptyWhen(txt) {
     now := ZoneNow("CT"), d := FormatTime(now, "MM/dd/yyyy"), t := FormatTime(now, "HH:mm")
     if IsNowTxt(txt)                                     ; "now": today, current time (CT)
         return {date: d, time: t}
-    if RegExMatch(txt, "\b(\d{1,2}):?(\d{2})\b(?!\s*/)", &m) && m[1] < 24 && m[2] < 60
+    if RegExMatch(txt, "(?<![/\d])\b(\d{1,2}):?(\d{2})\b(?!\s*/)", &m) && m[1] < 24 && m[2] < 60
         t := Format("{:02}:{:02}", m[1], m[2])
     mons := Map("jan", 1, "feb", 2, "mar", 3, "apr", 4, "may", 5, "jun", 6, "jul", 7, "aug", 8, "sep", 9, "oct", 10, "nov", 11, "dec", 12)
     if RegExMatch(txt, "\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?", &m)
