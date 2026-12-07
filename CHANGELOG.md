@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **New:** a portable zip: unzip and double-click `Haulkey.exe`, no
+  AutoHotkey install needed. *Start with Windows* works with it too.
 - **Changed:** the call card's *Highway ↗* button opens Highway in a new tab
   of the browser Front runs in (Edge), not your default browser.
 - **Changed:** Fill our system (Ctrl+Alt+V) on a driver-empty update now always

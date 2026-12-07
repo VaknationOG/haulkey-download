@@ -36,6 +36,12 @@ recipients and waits for your OK first.
 **Updating:** close Haulkey (Ctrl+Alt+Shift+Esc), replace `Haulkey.ahk` with
 the new file from SharePoint, then double-click it again. Your settings stay.
 
+**No AutoHotkey? Use the portable zip.** Unzip `Haulkey-portable.zip` into a
+folder of its own and double-click **`Haulkey.exe`**: nothing to install.
+`Haulkey.exe` is AutoHotkey v2 renamed; it runs the `Haulkey.ahk` next to it.
+To update, replace only `Haulkey.ahk`. If Windows shows "Windows protected
+your PC", click *More info → Run anyway* (or ask IT if it's blocked).
+
 ---
 
 ## Hotkeys

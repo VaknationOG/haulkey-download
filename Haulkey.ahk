@@ -2598,12 +2598,14 @@ LoadSettings() {
     if (CFG["startup"] = "1" || CFG["startup"] = "0")             ; older settings file
         CFG["startup"] := (CFG["startup"] = "1") ? "On" : "Off"
     if FileExist(OLD_AUTOSTART_LNK) {                ; one-time move to the new shortcut name: new one first
-        try FileCreateShortcut(A_ScriptFullPath, AUTOSTART_LNK, A_ScriptDir)
+        try FileCreateShortcut(A_AhkPath, AUTOSTART_LNK, A_ScriptDir, Chr(34) A_ScriptFullPath Chr(34))   ; runs this exe (AutoHotkey or the portable Haulkey.exe) with this script
         try FileDelete(OLD_AUTOSTART_LNK)
         if FileExist(OLD_AUTOSTART_LNK)
             Log("couldn't delete the old 'Front hotkeys' startup shortcut")
     }
     CFG["autostart"] := (FileExist(AUTOSTART_LNK) || FileExist(OLD_AUTOSTART_LNK)) ? "On" : "Off"
+    if (CFG["autostart"] = "On")                     ; keep the shortcut pointing at what runs now (installed AutoHotkey or portable Haulkey.exe)
+        try FileCreateShortcut(A_AhkPath, AUTOSTART_LNK, A_ScriptDir, Chr(34) A_ScriptFullPath Chr(34))
     ApplySetting("speed", CFG["speed"])
     ApplySetting("anim", CFG["anim"])
     ApplySetting("snooze", CFG["snooze"])
@@ -2634,7 +2636,7 @@ ApplySetting(key, value) {
         case "autostart":                       ; shortcut in the Windows Startup folder
             try {
                 if (value = "On")
-                    FileCreateShortcut(A_ScriptFullPath, AUTOSTART_LNK, A_ScriptDir)
+                    FileCreateShortcut(A_AhkPath, AUTOSTART_LNK, A_ScriptDir, Chr(34) A_ScriptFullPath Chr(34))   ; runs this exe (AutoHotkey or the portable Haulkey.exe) with this script
                 else if FileExist(AUTOSTART_LNK)
                     FileDelete(AUTOSTART_LNK)
             }
