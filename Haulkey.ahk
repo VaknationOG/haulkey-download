@@ -250,13 +250,24 @@ ReleaseModifiers() {
 ; hauling" when a POD/BOL is there, otherwise "thank you for the update".
 ; Can't read Front = hauling (the old behaviour). Typed only, you press send.
 PodReply() {
-    txt := ""
-    try txt := ScreenText()                   ; read first, nothing is clicked
+    txt := "", files := [], items := 0
+    try {
+        cv := ConvText()                      ; read first, nothing is clicked
+        txt := cv["text"], files := cv["files"], items := cv["items"]
+    }
+    if (txt = "") {
+        try txt := ScreenText()               ; fall back to the old text-only read
+        items := txt = "" ? 0 : StrSplit(txt, "`n").Length
+    }
     kind := ["hauling", "couldn't read the email"]
     if (txt != "")
-        kind := ReplyKind(txt)
+        kind := ReplyKind(txt, files)
     key := kind[1] = "update" ? "replyupd" : "reply"
-    try TrayTip(kind[1] = "update" ? "No POD found, so: thank you for the update" : (txt = "" ? "Couldn't read the email, so: thank you for hauling" : "POD found, so: thank you for hauling"), "Haulkey", "Iconi Mute")
+    names := ""
+    for f in files
+        names .= (names = "" ? "" : ", ") f
+    Log("  reply: " kind[1] " | " kind[2] " | items read: " items " | files: " (names = "" ? "none" : names))
+    try TrayTip(kind[1] = "update" ? "No POD found, so: thank you for the update (" kind[2] ")" : (txt = "" ? "Couldn't read the email, so: thank you for hauling" : "POD found, so: thank you for hauling (" kind[2] ")"), "Haulkey", "Iconi Mute")
     TruckStart("Replying to carrier...", 2)
     OpenReply(KEY_REPLY)                      ; wait for the reply box
     TruckStep("Typing reply...")
@@ -268,8 +279,8 @@ PodReply() {
 
 ; "hauling" when the conversation shows a POD / BOL / delivery proof, else "update".
 ; Returns [kind, short reason]. Whole words only, so "pod" inside other words doesn't count.
-ReplyKind(txt) {
-    why := PodEvidence(txt)
+ReplyKind(txt, files := "") {
+    why := PodEvidence(txt, files)
     if (why != "")
         return ["hauling", why]
     return ["update", "no POD or BOL attached"]
@@ -278,11 +289,19 @@ ReplyKind(txt) {
 ; Real proof of delivery in the open conversation: a POD/BOL-like file name, "attached" next
 ; to POD/BOL, or "signed POD/BOL". Our own request lines ("please send the POD") don't count.
 ; Returns a short reason, or "" when there is none.
-PodEvidence(txt) {
+PodEvidence(txt, files := "") {
     doc := "(POD|BOL|proof\s+of\s+delivery|bill\s+of\s+lading)"
+    hasFile := IsObject(files) && files.Length > 0
+    kwFound := ""
     for line in StrSplit(txt, "`n", "`r") {
+        isReq := false
         if RegExMatch(line, "i)(please|kindly)\s+(send|provide)|send\s+us|\bneed\b.{0,20}\b" doc)   ; our own request line...
             && !RegExMatch(line, "i)\b(attached|attaching|here is|here's)\b")                     ; ...unless it also has the file ("attached as requested")
+            isReq := true
+        if (!isReq && kwFound = "" && !RegExMatch(line, "i)to\s+follow|will\s+(send|forward)|pending|once\s+(we|I)\s+get")
+            && RegExMatch(line, "i)(?<![A-Za-z])(POD|BOL|proof\s+of\s+delivery|bill\s+of\s+lading|delivered|signed)(?![A-Za-z])", &km))
+            kwFound := km[1]
+        if isReq
             continue
         if RegExMatch(line, "i)(?<![A-Za-z])(pod|bol|delivery)(?![A-Za-z])[\w\- ]*\.(pdf|jpe?g|png|heic|tiff?)\b")
             return "POD/BOL file attached"
@@ -291,6 +310,8 @@ PodEvidence(txt) {
         if RegExMatch(line, "i)\bsigned\s+" doc "\b")
             return "signed POD/BOL"
     }
+    if (hasFile && kwFound != "")
+        return "file attached + '" kwFound "' in the email"
     return ""
 }
 
@@ -7997,6 +8018,85 @@ LoadText() {
     screen := ScreenText()
     Log("  clipboard isn't a load summary, read " StrLen(screen) " characters from the open email")
     return screen != "" ? screen : clip
+}
+
+; For the smart reply: names of text, links, buttons, list items, images and documents in the
+; right part of the Edge window (Front's conversation pane, not the inbox list on the left).
+; Attachment chips are buttons/links, so ScreenText never saw them. Returns
+; Map("text", all names one per line, "files", [file names], "items", count).
+ConvText(maxItems := 2000) {
+    static uia := 0
+    res := Map("text", "", "files", [], "items", 0)
+    seen := Map()
+    try {
+        if !uia
+            uia := ComObject("{ff48dba4-60ef-4201-aa87-54103eef594e}", "{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}")
+        hwnd := (IsSet(EDGE_WIN) && EDGE_WIN) ? EDGE_WIN : WinExist("A")
+        WinGetPos(&wx, , &ww, , hwnd)
+        minX := wx + ww * 0.4                                             ; right ~60% only
+        root := 0, orc := 0, arr := 0, count := 0
+        conds := []                                                       ; every condition we create, freed in finally
+        try {
+            ComCall(6, uia, "ptr", hwnd, "ptr*", &root)                   ; ElementFromHandle
+            for ctl in [50020, 50005, 50000, 50007, 50030] {              ; Text, Link, Button, ListItem, Document
+                typ := Buffer(24, 0), c := 0
+                NumPut("ushort", 3, typ, 0), NumPut("int", ctl, typ, 8)
+                ComCall(23, uia, "int", 30003, "ptr", typ, "ptr*", &c)    ; ControlType = ctl
+                conds.Push(c)
+                if (A_Index = 1) {
+                    orc := c
+                } else {
+                    nc := 0
+                    ComCall(28, uia, "ptr", orc, "ptr", c, "ptr*", &nc)   ; CreateOrCondition
+                    conds.Push(nc)
+                    orc := nc
+                }
+            }
+            n := 0
+            ComCall(6, root, "int", 4, "ptr", orc, "ptr*", &arr)          ; ONE FindAll
+            ComCall(3, arr, "int*", &n)
+            Loop n {
+                if (count >= maxItems)
+                    break
+                e := 0
+                ComCall(4, arr, "int", A_Index - 1, "ptr*", &e)
+                try {
+                    off := 0, rc := Buffer(16, 0), b := 0
+                    ComCall(43, e, "ptr", rc)                             ; BoundingRectangle first: cheap
+                    cx := (NumGet(rc, 0, "int") + NumGet(rc, 8, "int")) / 2
+                    if (cx >= minX) {                                     ; left-side items never get their Name read
+                        ComCall(38, e, "int*", &off)                      ; IsOffscreen
+                        if !off {
+                            ComCall(23, e, "ptr*", &b)
+                            if b {
+                                t := Trim(StrGet(b))
+                                DllCall("OleAut32\SysFreeString", "ptr", b)
+                                if (t != "" && !seen.Has(t)) {
+                                    seen[t] := 1
+                                    count += 1
+                                    res["text"] .= t "`n"
+                                    if RegExMatch(t, "i)([^\\/\r\n]+?\.(?:pdf|jpe?g|png|heic|tiff?))(?![A-Za-z])", &m)
+                                        && !RegExMatch(m[1], "i)^\s*image\d+\.(png|jpe?g|gif)$")   ; signature logos
+                                        res["files"].Push(Trim(m[1]))
+                                }
+                            }
+                        }
+                    }
+                }
+                ObjRelease(e)
+            }
+            res["items"] := count
+        } finally {
+            if arr
+                ObjRelease(arr)
+            for c in conds
+                if c
+                    ObjRelease(c)
+            if root
+                ObjRelease(root)
+        }
+    }
+    return res
 }
 
 ; All text in Front's open conversation ("Viewer"), one piece per line.

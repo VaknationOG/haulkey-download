@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Fixed:** the smart reply (Ctrl+Alt+R) now sees attached files like
+  scan001.pdf or IMG_2231.jpg, and only reads the open conversation, not the
+  inbox list. A file plus "POD", "delivered" or "signed" in the email now
+  gives "thank you for hauling". The pop-up says why it chose.
 - **Fixed:** the menu no longer jumps or flickers when you change a tile,
   template, theme or colour: it stays exactly where it was.
 - **Changed:** "+ Add tile" is grouped by size (Small, Wide, Tall, Large,
