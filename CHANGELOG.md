@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **New:** the recap cards now show real graphs. The daily card is built
+  around what you did most yesterday ("Yesterday was a POD day"), compares
+  it with a usual same weekday, and shows a different set of graphs each
+  day (line + donut, columns + top hotkeys, running total + reach rate,
+  or a heat strip + peak hour and streak badge). The Monday card asks
+  "Did you beat the week before?" with a running-total chart against the
+  best of the 4 weeks before, what filled the week by type, time saved
+  per hotkey, detention $ and your hotkey of the week.
+
+- **New:** The call card works out the miles to pickup by itself. Once the
+  empty city and the pickup city are there and the miles box is empty, it
+  looks up the driving distance in the background, fills the miles (shown in
+  italics with "≈ auto" until you type your own) and the ETA estimate follows.
+  A small route line with the distance and drive time appears under the
+  boxes. Open map still works. Turn it off in Settings (Call card auto miles).
 - **Fixed:** POD forward (Ctrl+Alt+F) put the carrier's email in *To* when
   the load had no Primary Contact email. It now reads each contact block on
   its own and never uses the carrier's or your own address.

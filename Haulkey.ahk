@@ -2712,6 +2712,7 @@ CFG := Map("speed", "Normal", "anim", "On", "snooze", "1.2", "sound", "Off", "st
          , "typedwhere", "Front", "recap", "Daily"       ; recap: Daily (daily + weekly cards) / Weekly / Off
          , "frost", "Off", "clarity", "Smoky", "party", "On"
          , "weather", "On"                               ; call card weather chips (Open-Meteo + NWS alerts)
+         , "automiles", "On"                             ; call card: miles + route line from OSRM (only city coordinates leave the PC)
          , "retrymins", "30"                           ; Unreachable note: "try again in N minutes"
          , "lumpermail", "", "lumperpay", "EFS")        ; lumper request: where it goes (your ini only) + last "Pay via"
 SPEEDS := Map("Slow", [0.4, 2.5], "Normal", [0.25, 1.5], "Fast", [0.15, 1.0])   ; [short, load] seconds
@@ -5023,6 +5024,7 @@ MenuSettingsTab(g, colR, top, W) {
                             , ["snooze", "Snooze countdown", ["1", "1.2", "2"], " s"]
                             , ["placement", "Placement check", ["On", "Off"], ""]
                             , ["weather", "Call card weather", ["On", "Off"], ""]
+                            , ["automiles", "Call card auto miles", ["On", "Off"], ""]
                             , ["browser", "Browser", ["Edge", "Chrome", "Both"], ""]
                             , ["typedwhere", "Typed words work in", ["Front", "All apps"], ""]
                             , ["autostart", "Start with Windows", ["On", "Off"], ""]
@@ -5992,6 +5994,14 @@ StrJoin(arr, sep) {
 MODAL_N := 0                                              ; open call card / confirmation box / detention / layover cards
 RECAP := {wgui: "", dgui: "", left: 0, tries: 0, whome: 0, wleft: 0, wact: false, dx: 0}
 OnMessage(0x202, RecapClickAny)                           ; WM_LBUTTONUP: backup way to close a recap card
+; What you can do the most of in a day (daily card): keys = [daily] hotkey counts; the "all" stand-in = every action, used when no key data exists.
+RECAP_ACTS := [{id: "pod", keys: ["pod"], title: "a POD day", many: "PODs", one: "POD", col: "good"}
+    , {id: "call", keys: ["confirm", "noanswer"], title: "a calls day", many: "calls", one: "call", col: "accent"}
+    , {id: "reply", keys: ["reply"], title: "a reply day", many: "replies", one: "reply", col: "4FA3FF"}
+    , {id: "snooze", keys: ["snooze"], title: "a snooze day", many: "snoozes", one: "snooze", col: "FF7EB6"}
+    , {id: "det", keys: ["detention"], title: "a detention day", many: "detention requests", one: "detention request", col: "gold"}
+    , {id: "req", keys: ["update", "driver", "podreq", "eta", "layover", "lumper"], title: "a check-in day", many: "check-ins", one: "check-in", col: "B07CFF"}]
+RECAP_ACT_ALL := {id: "all", keys: [], title: "a busy day", many: "actions", one: "action", col: "accent"}
 
 ; Waits for a card to close and counts it as open meanwhile (so a recap never lands on top of it).
 ModalWait(hwnd) {
@@ -6094,6 +6104,122 @@ RecapKeyName(k) {
     return StrUpper(SubStr(nm, 1, 1)) SubStr(nm, 2)
 }
 
+; ---- recap card charts: small pictures drawn by the same code as the Home tiles (TileChartBmp) ----
+RecapCol(c) => (c = "accent") ? UI_ACCENT : (c = "good") ? UI_GOOD : (c = "gold") ? UI_GOLD : c
+
+; One chart picture on a recap card (logical px, like TilePic). Falls back to a short text if GDI+ fails.
+RecapChart(g, list, x, y, w, h, typ, ser, cols, names, tot, n, mets, ex := "") {
+    TilePic(g, list, x, y, w, h, () => TileChartBmp(w, h, typ, ser, cols, names, tot, n, mets, 0, 0, ex))
+}
+
+; Running total Mon-Fri of a day series for the week `wk` weeks back (1 = last week); sm = days since this Monday.
+RecapWeekRow(sr, sm, wk) {
+    row := [], cum := 0, L := sr.Length
+    Loop 5 {
+        d := sm + 7 * wk - (A_Index - 1)
+        cum += (d >= 0 && d < L) ? sr[L - d] : 0
+        row.Push(cum)
+    }
+    return row
+}
+
+; The quiet "nothing yet" line where a chart would be.
+RecapNoData(g, x, y, w, h) {
+    g.SetFont("s9 w400 c" UI_DIM, "Segoe UI")
+    g.AddText("x" x " y" y " w" w " h" h " Center +0x200 Background" UI_PANEL, "No data yet")
+}
+
+; A small tile: dim caption over a bold value.
+RecapChip(g, x, y, w, h, cap, val, col) {
+    TileBgPic(g, [], x, y, w, h)
+    g.SetFont("s8 w700 c" UI_DIM, "Segoe UI")
+    g.AddText("x" (x + 12) " y" (y + 5) " w" (w - 24) " h16 +0x200 Background" UI_PANEL, cap)
+    g.SetFont("s12 w700 c" col, "Segoe UI")
+    g.AddText("x" (x + 12) " y" (y + 21) " w" (w - 24) " h22 +0x200 Background" UI_PANEL, val)
+}
+
+; A rounded tile with a small caption; the chart goes at (x + 8, y + 22, w - 16, h - 30).
+RecapTile(g, list, x, y, w, h, cap) {
+    TileBgPic(g, list, x, y, w, h)
+    g.SetFont("s8 w700 c" UI_DIM, "Segoe UI")
+    list.Push(g.AddText("x" (x + 10) " y" (y + 5) " w" (w - 20) " h16 +0x200 Background" UI_PANEL, cap))
+}
+
+; Count of one activity on the day `dago` days ago.
+RecapActCount(daily, act, dago) {
+    day := FormatTime(DateAdd(A_Now, -dago, "Days"), "yyyyMMdd"), s := 0
+    if !act.keys.Length
+        return IniNum(daily, day)
+    for k in act.keys
+        s += IniNum(daily, day "_k_" k)
+    return s
+}
+
+; Yesterday's top activity (most counts), or the "all actions" stand-in, or "" when there is nothing.
+RecapPickAct(daily, ya) {
+    best := "", bc := 0
+    for act in RECAP_ACTS {
+        c := RecapActCount(daily, act, ya)
+        if (c > bc)
+            best := act, bc := c
+    }
+    if IsObject(best)
+        return best
+    return (RecapActCount(daily, RECAP_ACT_ALL, ya) > 0) ? RECAP_ACT_ALL : ""
+}
+
+; Days-ago of the last n workdays up to `start` days ago, newest first.
+RecapWorkDays(start, n) {
+    out := [], d := start
+    while (out.Length < n) {
+        d := RecapWorkAgo(d)
+        out.Push(d), d += 1
+    }
+    return out
+}
+
+; Average of the same weekday in the 4 weeks before (only days that had any): {avg, n}.
+RecapUsual(daily, act, ya) {
+    s := 0, n := 0
+    Loop 4 {
+        c := RecapActCount(daily, act, ya + 7 * A_Index)
+        if (c > 0)
+            s += c, n += 1
+    }
+    return {avg: n ? Round(s / n) : 0, n: n}
+}
+
+; Busiest hour of a day as "10a" / "2p", "" when [hours] has nothing.
+RecapPeakHour(dago) {
+    hrs := IniSection("hours"), day := FormatTime(DateAdd(A_Now, -dago, "Days"), "yyyyMMdd"), bh := -1, bc := 0
+    Loop 24 {
+        c := IniNum(hrs, day Format("{:02}", A_Index - 1))
+        if (c > bc)
+            bc := c, bh := A_Index - 1
+    }
+    return (bh < 0) ? "" : (Mod(bh, 12) = 0 ? 12 : Mod(bh, 12)) (bh >= 12 ? "p" : "a")
+}
+
+; Time saved per hotkey (count x SAVE_SECONDS) over days a..b ago, top n: [{key, v}].
+RecapSavedBy(daily, a, b, n) {
+    rows := [], out := []
+    for key, secs in SAVE_SECONDS {
+        cnt := 0
+        Loop b - a + 1
+            cnt += IniNum(daily, FormatTime(DateAdd(A_Now, -(a + A_Index - 1), "Days"), "yyyyMMdd") "_k_" key)
+        if (cnt > 0)
+            rows.Push({key: key, v: cnt * secs})
+    }
+    while (out.Length < n && rows.Length) {
+        bi := 1
+        for i, r in rows
+            if (r.v > rows[bi].v)
+                bi := i
+        out.Push(rows.RemoveAt(bi))
+    }
+    return out
+}
+
 RecapOpenHome() {
     MNU.tab := "home"
     SetTimer(() => ShowMenu(), -30)
@@ -6119,65 +6245,94 @@ RecapWeekly(force := false) {
     if IsObject(RECAP.wgui)
         try RECAP.wgui.Destroy()
     rangeTxt := FormatTime(DateAdd(A_Now, -b, "Days"), "MMM d") " - " FormatTime(DateAdd(A_Now, -a, "Days"), "MMM d")
-    keys := RecapTopKeys(daily, a, b, 3)
-    W := 460, X := 24
+    W := 540, X := 22, cw := W - 2 * X
+    ; --- data: last week vs the week before vs the best of the 4 before that (running totals Mon-Fri) ---
+    wsr := TileMetricSeries("c:all", 42, daily)
+    wrow := (wk) => RecapWeekRow(wsr, sm, wk)
+    r1 := wrow(1), r2 := wrow(2), bestW := 2, bestR := r2
+    Loop 4 {                                                 ; weeks 2..5 back
+        rr := wrow(A_Index + 1)
+        if (rr[5] > bestR[5])
+            bestW := A_Index + 1, bestR := rr
+    }
+    lt := r1[5], pt := r2[5], bt := bestR[5]
+    if (lt > pt && pt > 0)
+        vtxt := "Yes: " Thou(lt) " actions, up " Round(100 * (lt - pt) / pt) "% on the week before", vcol := UI_GOOD
+    else if (lt > pt)
+        vtxt := "Yes: " Thou(lt) " actions, and nothing to compare with before", vcol := UI_GOOD
+    else if (lt < pt)
+        vtxt := "Not this time: " Thou(lt) " actions, " Thou(pt - lt) " fewer than the week before", vcol := UI_WARN
+    else
+        vtxt := "A dead heat with the week before (" Thou(lt) " actions)", vcol := UI_DIM
+    medal := (lt > 0 && lt >= bt && bt > 0)
     g := Gui("+AlwaysOnTop -Caption +ToolWindow")
     RECAP.wgui := g
     g.BackColor := UI_BG
     g.MarginX := 0, g.MarginY := 0
     g.AddText("x0 y0 w" W " h5 Background" UI_ACCENT)
     g.SetFont("s9 w700 c" UI_ACCENT, "Segoe UI")
-    g.AddText("x" X " y18 w" (W - 2 * X - 40), "LAST WEEK  ·  " rangeTxt)
+    g.AddText("x" X " y16 w" (cw - 40), "LAST WEEK  ·  " rangeTxt)
     g.SetFont("s16 w700 c" UI_TEXT, "Segoe UI")
-    g.AddText("x" X " y38 w" (W - 2 * X - 40) " h32 +0x200", "Your week on the board")
+    g.AddText("x" X " y34 w" (cw - 40) " h30 +0x200", "Did you beat the week before?")
+    g.SetFont("s10 w600 c" vcol, "Segoe UI")
+    g.AddText("x" X " y64 w" cw " h20 +0x200", vtxt (medal ? "   ★ best of the last 5 weeks" : ""))
     g.SetFont("s12 w700 c" UI_DIM, "Segoe UI")
     g.AddText("x" (W - 44) " y12 w32 h32 Center +0x200 +0x100", "✕").OnEvent("Click", (*) => RecapWeeklyDone("✕"))   ; always-there close
-    tw := (W - 2 * X - 10) // 2, th := 74
-    for i, mt in mets {
-        x := X + Mod(i - 1, 2) * (tw + 10), ty := 82 + ((i - 1) // 2) * (th + 10)
-        dl := RecapDelta(mt[1], cur[mt[1]], prv[mt[1]])
-        TileBgPic(g, [], x, ty, tw, th)                        ; rounded tile
-        g.SetFont("s8 w700 c" UI_DIM, "Segoe UI")
-        g.AddText("x" (x + 14) " y" (ty + 8) " w" (tw - 28) " h16 +0x200 +0x100 Background" UI_PANEL, mt[2])
-        g.SetFont("s16 w700 c" UI_TEXT, "Segoe UI")
-        g.AddText("x" (x + 14) " y" (ty + 24) " w" (tw - 28) " h30 +0x200 +0x100 Background" UI_PANEL, RecapFmt(mt[1], cur[mt[1]]))
-        g.SetFont("s9 w700 c" dl[2], "Segoe UI")
-        g.AddText("x" (x + 14) " y" (ty + 52) " w" (tw - 28) " h18 +0x200 +0x100 Background" UI_PANEL, dl[1])
-    }
-    y := 82 + 2 * (th + 10) + 6
-    if keys.Length {
-        g.SetFont("s8 w700 c" UI_DIM, "Segoe UI")
-        g.AddText("x" X " y" y " w" (W - 2 * X), "TOP HOTKEYS")
-        y += 20
-        for i, it in keys {
-            g.SetFont("s10 w600 c" UI_TEXT, "Segoe UI")
-            g.AddText("x" X " y" y " w300 h20 +0x200", i "   " RecapKeyName(it[2]))
-            g.SetFont("s10 w700 c" UI_ACCENT, "Segoe UI")
-            g.AddText("x" (W - X - 100) " y" y " w100 h20 Right +0x200", Thou(it[1]) "×")
-            y += 22
+    ; --- row 1: the wow lines + stacked columns by type ---
+    colw := (cw - 8) // 2, gap := 8                          ; ONE column split + ONE gap for row 1, the chips and the buttons
+    y := 94, lw := colw, rw := cw - colw - gap, th := 176, ch := th - 30
+    RecapTile(g, [], X, y, lw, th, "RUNNING TOTAL, MON-FRI")
+    nm2 := (bestW = 2) ? "Week before (best) " Thou(pt) : "Week before " Thou(pt)
+    sers := [r1, r2], cls := [UI_ACCENT, UI_DIM], nms := ["Last week " Thou(lt), nm2], dsh := [false, true]
+    if (bestW != 2)
+        sers.Push(bestR), cls.Push(UI_GOLD), nms.Push("Best of 4 before " Thou(bt)), dsh.Push(true)
+    mm := [], tt := []
+    for s in sers
+        mm.Push("c:all"), tt.Push(s[5])
+    if (lt + pt + bt > 0)
+        RecapChart(g, [], X + 8, y + 22, lw - 16, ch, "line", sers, cls, nms, tt, 5, mm, {xl: ["Mon", "Tue", "Wed", "Thu", "Fri"], dash: dsh})
+    else
+        RecapNoData(g, X + 8, y + 22, lw - 16, ch)
+    RecapTile(g, [], X + lw + 8, y, rw, th, "WHAT FILLED THE WEEK")
+    cats := ["rep", "pod", "req", "snz", "typ"], ccol := ["4FA3FF", UI_GOOD, "B07CFF", "FF7EB6", "2EC4B6"]
+    cs := [], cn := [], cm := [], ctot := [], csum := 0
+    for cat in cats {
+        cser := TileMetricSeries("c:" cat, 42, daily), row := [], rs := 0
+        Loop 5 {
+            d := sm + 7 - (A_Index - 1), v := (d >= 0 && d <= 41) ? cser[42 - d] : 0
+            row.Push(v), rs += v
         }
-        y += 6
+        cs.Push(row), cn.Push(TileMetricName("c:" cat)), cm.Push("c:" cat), ctot.Push(rs), csum += rs
     }
-    s := cur["c:s"]
-    quips := s >= 7200 ? ["Over two hours back. That's a whole movie you didn't spend typing."
-                        , "Two-plus hours saved. The trucks salute you."]
-          : s >= 3600 ? ["More than an hour saved. Long lunch, anyone?"
-                       , "An hour-plus back in your pocket. Not bad at all."]
-          : s >= 1200 ? ["A solid chunk of time saved. The dock crew approves."
-                       , "Nice rolling. Every minute saved is a coffee earned."]
-          : ["A quiet week, quick fingers. Next week the trucks roll harder."
-           , "Light week on the board. Warm up the forklift."]
-    g.SetFont("s10 w400 c" UI_DIM, "Segoe UI")
-    g.AddText("x" X " y" y " w" (W - 2 * X) " h40", quips[Random(1, quips.Length)])
-    y += 52
-    bw := (W - 2 * X - 12) // 2
+    if (csum > 0)
+        RecapChart(g, [], X + lw + 16, y + 22, rw - 16, ch, "stack", cs, ccol, cn, ctot, 5, cm, {xl: ["Mon", "Tue", "Wed", "Thu", "Fri"]})
+    else
+        RecapNoData(g, X + lw + 16, y + 22, rw - 16, ch)
+    y += th + 8
+    ; --- row 2: time saved per hotkey (top 5) ---
+    sb := RecapSavedBy(daily, a, b, 5), bh := 112
+    RecapTile(g, [], X, y, cw, bh, "TIME SAVED PER HOTKEY")
+    if sb.Length {
+        bs := [], bn := [], bt2 := [], bm := [], bc := []
+        for r in sb
+            bs.Push([r.v]), bn.Push(RecapKeyName(r.key)), bt2.Push(r.v), bm.Push("x:savedby"), bc.Push(UI_ACCENT)
+        RecapChart(g, [], X + 8, y + 22, cw - 16, bh - 30, "bar", bs, bc, bn, bt2, 1, bm)
+    } else
+        RecapNoData(g, X + 8, y + 22, cw - 16, bh - 30)
+    y += bh + 8
+    ; --- chips: detention $ and the hotkey of the week ---
+    chh := 46, keys := RecapTopKeys(daily, a, b, 1)
+    RecapChip(g, X, y, colw, chh, "DETENTION $ LAST WEEK", "$" Money(cur["c:money"]), UI_GOLD)
+    RecapChip(g, X + colw + gap, y, rw, chh, "HOTKEY OF THE WEEK", keys.Length ? RecapKeyName(keys[1][2]) "  ·  " Thou(keys[1][1]) "×" : "none yet", UI_ACCENT)
+    y += chh + 14
+    bw := colw
     g.SetFont("s10 w600 cFFFFFF", "Segoe UI")
     hm := g.AddText("x" X " y" y " w" bw " h36 Center +0x200 +0x100 Background" UI_ACCENT, "Open Home")
     hm.OnEvent("Click", RecapWeeklyHome)
     RECAP.whome := hm.Hwnd
     g.SetFont("s10 w600 c" UI_TEXT, "Segoe UI")
-    TileBgPic(g, [], X + bw + 12, y, bw, 36)
-    g.AddText("x" (X + bw + 12) " y" y " w" bw " h36 Center +0x200 +0x100 Background" UI_PANEL, "Close").OnEvent("Click", (*) => RecapWeeklyDone("Close button"))
+    TileBgPic(g, [], X + colw + gap, y, rw, 36)
+    g.AddText("x" (X + colw + gap) " y" y " w" rw " h36 Center +0x200 +0x100 Background" UI_PANEL, "Close").OnEvent("Click", (*) => RecapWeeklyDone("Close button"))
     g.OnEvent("Escape", (*) => RecapWeeklyDone("Esc (gui)"))
     g.OnEvent("Close", (*) => RecapWeeklyDone("window close"))
     H := y + 36 + 22
@@ -6290,42 +6445,60 @@ RecapTip(daily) {
 
 ; The small corner card: yesterday's numbers vs the day before. Returns true when shown.
 RecapDaily() {
-    daily := TileDailyMap(), ser := RecapData(daily)
-    mets := [["c:call", "CALLS"], ["c:pod", "PODs"], ["c:s", "TIME SAVED"]]
-    ya := RecapWorkAgo(1), pa := RecapWorkAgo(ya + 1)        ; last workday vs the one before (Tuesday: Monday vs Friday)
-    any := 0
-    for mt in mets
-        any += RecapAt(ser[mt[1]], ya)
-    if (any <= 0)                                            ; yesterday has no data: stay quiet
+    daily := TileDailyMap()
+    ya := RecapWorkAgo(1)                                    ; last workday (Tuesday: Monday)
+    act := RecapPickAct(daily, ya)
+    if !IsObject(act)                                        ; yesterday has no data: stay quiet
         return false
     RecapDailyClose()
-    W := 320, X := 16, cw := 92
+    cnt := RecapActCount(daily, act, ya), usual := RecapUsual(daily, act, ya)
+    wdn := FormatTime(DateAdd(A_Now, -ya, "Days"), "dddd")
+    if !usual.n
+        vtxt := "no usual " wdn " to compare with yet", vcol := UI_DIM
+    else if (cnt > usual.avg)
+        vtxt := "▲ " (cnt - usual.avg) " above a usual " wdn, vcol := UI_GOOD
+    else if (cnt < usual.avg)
+        vtxt := "▼ " (usual.avg - cnt) " below a usual " wdn, vcol := UI_BAD
+    else
+        vtxt := "right on a usual " wdn, vcol := UI_DIM
+    ; last 10 workdays of this activity, oldest first (the last point is yesterday)
+    wl := RecapWorkDays(ya, 10), c := {daily: daily, act: act, ya: ya, cnt: cnt, ser: [], xl: [], sum: 0}
+    Loop wl.Length {
+        d := wl[wl.Length - A_Index + 1], v := RecapActCount(daily, act, d)
+        c.ser.Push(v), c.sum += v
+        c.xl.Push(A_Index = wl.Length ? "Yest" : FormatTime(DateAdd(A_Now, -d, "Days"), "ddd"))
+    }
+    last := -1                                               ; the graph set rotates: never the same one two days in a row
+    try last := Integer(IniRead(INI_FILE, "state", "recap_layout", -1))
+    lay := (last < 0 || last > 3) ? Random(0, 3) : Mod(last + 1, 4)
+    try IniWrite(lay, INI_FILE, "state", "recap_layout")
+    W := 360, X := 16, cw := W - 2 * X
     g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")   ; E0x08000000: never takes focus
     RECAP.dgui := g
     g.BackColor := UI_BG
     g.MarginX := 0, g.MarginY := 0
     ctls := [g.AddText("x0 y0 w" W " h4 Background" UI_ACCENT)]
     g.SetFont("s8 w700 c" UI_ACCENT, "Segoe UI")
-    ctls.Push(g.AddText("x" X " y12 w150", "YESTERDAY"))
+    ctls.Push(g.AddText("x" X " y12 w150", "YESTERDAY  ·  " StrUpper(FormatTime(DateAdd(A_Now, -ya, "Days"), "ddd"))))
     g.SetFont("s7 w400 c" UI_DIM, "Segoe UI")
-    ctls.Push(g.AddText("x" (W - X - 170) " y13 w150 Right", "click to open Home"))
-    for i, mt in mets {
-        x := X + (i - 1) * (cw + 6), now := RecapAt(ser[mt[1]], ya), dl := RecapDelta(mt[1], now, RecapAt(ser[mt[1]], pa))
-        g.SetFont("s14 w700 c" UI_TEXT, "Segoe UI")
-        ctls.Push(g.AddText("x" x " y32 w" cw " h30 Center +0x200 Background" UI_PANEL, RecapFmt(mt[1], now)))
-        g.SetFont("s8 w600 c" UI_DIM, "Segoe UI")
-        ctls.Push(g.AddText("x" x " y62 w" cw " h16 Center +0x200 Background" UI_PANEL, mt[2]))
-        g.SetFont("s8 w700 c" dl[2], "Segoe UI")
-        ctls.Push(g.AddText("x" x " y78 w" cw " h20 Center +0x200 Background" UI_PANEL, dl[1]))
+    ctls.Push(g.AddText("x" (W - X - 170 - 14) " y13 w170 Right", "click to open Home"))
+    g.SetFont("s13 w700 c" UI_TEXT, "Segoe UI")
+    ctls.Push(g.AddText("x" X " y28 w" cw " h26 +0x200", "Yesterday was " act.title))
+    g.SetFont("s9 w600 c" vcol, "Segoe UI")
+    ctls.Push(g.AddText("x" X " y54 w" cw " h18 +0x200", cnt " " (cnt = 1 ? act.one : act.many) "  ·  " vtxt))
+    y := 80
+    switch lay {
+        case 0: y := RecapDailyLay0(g, ctls, X, y, cw, c)
+        case 1: y := RecapDailyLay1(g, ctls, X, y, cw, c)
+        case 2: y := RecapDailyLay2(g, ctls, X, y, cw, c)
+        default: y := RecapDailyLay3(g, ctls, X, y, cw, c)
     }
-    g.SetFont("s9 w400 c" UI_TEXT, "Segoe UI")
-    ctls.Push(g.AddText("x" X " y110 w" (W - 2 * X) " h40", RecapTip(daily)))
     ; clicks are handled by RecapClickAny (WM_LBUTTONUP): ✕ closes at once, anywhere else opens Home
     g.SetFont("s10 w700 c" UI_DIM, "Segoe UI")
     dxc := g.AddText("x" (W - 32) " y6 w26 h24 Center +0x200 +0x100", "✕")
     dxc.OnEvent("Click", (*) => RecapDailyClose("✕"))      ; fallback; safe if RecapClickAny also closes it
     RECAP.dx := dxc.Hwnd
-    H := 160
+    H := y + 10
     Rounded(g.Hwnd)
     FrontScreen(&l, &t, &r, &bt)
     sw := Round(W * A_ScreenDPI / 96), sh := Round(H * A_ScreenDPI / 96), pad := Round(16 * A_ScreenDPI / 96)
@@ -6339,6 +6512,112 @@ RecapDaily() {
     SetTimer(RecapDailyTick, 250)
     return true
 }
+; ---- the four graph sets of the daily card (each takes the card, x / y / width and the data object c; returns the next y) ----
+; Set 0: line of the activity + donut of what yesterday was made of.
+RecapDailyLay0(g, ls, x, y, w, c) {
+    col := RecapCol(c.act.col)
+    RecapTile(g, ls, x, y, w, 114, "LAST 10 WORKDAYS")
+    RecapChart(g, ls, x + 8, y + 22, w - 16, 84, "line", [c.ser], [col], [c.act.many], [c.sum], 10, ["c:all"], {xl: c.xl})
+    y += 122
+    mix := []
+    for a in RECAP_ACTS {
+        n := RecapActCount(c.daily, a, c.ya)
+        if (n > 0)
+            mix.Push({a: a, n: n})
+    }
+    RecapTile(g, ls, x, y, w, 98, "WHAT YESTERDAY WAS MADE OF")
+    if mix.Length {
+        ser := [], cols := [], names := [], tot := [], mets := []
+        while mix.Length {
+            bi := 1
+            for i, it in mix
+                if (it.n > mix[bi].n)
+                    bi := i
+            it := mix.RemoveAt(bi)
+            ser.Push([it.n]), cols.Push(RecapCol(it.a.col)), names.Push(it.a.many), tot.Push(it.n), mets.Push("c:all")
+        }
+        RecapChart(g, ls, x + 8, y + 22, w - 16, 68, "pie", ser, cols, names, tot, 1, mets)
+    } else
+        RecapNoData(g, x + 8, y + 22, w - 16, 68)
+    return y + 98 + 12
+}
+
+; Set 1: columns of the activity + bars of yesterday's top hotkeys.
+RecapDailyLay1(g, ls, x, y, w, c) {
+    col := RecapCol(c.act.col)
+    RecapTile(g, ls, x, y, w, 114, "LAST 10 WORKDAYS")
+    RecapChart(g, ls, x + 8, y + 22, w - 16, 84, "col", [c.ser], [col], [c.act.many], [c.sum], 10, ["c:all"], {xl: c.xl})
+    y += 122
+    keys := RecapTopKeys(c.daily, c.ya, c.ya, 4)
+    RecapTile(g, ls, x, y, w, 94, "YESTERDAY'S TOP HOTKEYS")
+    if keys.Length {
+        ser := [], cols := [], names := [], tot := [], mets := []
+        for it in keys
+            ser.Push([it[1]]), cols.Push(col), names.Push(RecapKeyName(it[2])), tot.Push(it[1]), mets.Push("c:all")
+        RecapChart(g, ls, x + 8, y + 22, w - 16, 66, "bar", ser, cols, names, tot, 1, mets)
+    } else
+        RecapNoData(g, x + 8, y + 22, w - 16, 66)
+    return y + 94 + 12
+}
+
+; Set 2: running total area of the activity + reach rate sparkline.
+RecapDailyLay2(g, ls, x, y, w, c) {
+    col := RecapCol(c.act.col)
+    RecapTile(g, ls, x, y, w, 102, "10-WORKDAY RUNNING TOTAL")
+    RecapChart(g, ls, x + 8, y + 22, w - 16, 74, "total", [c.ser], [col], [c.act.many], [c.sum], 10, ["c:all"])
+    y += 110
+    vals := [], any := false
+    Loop 7                                                   ; the 7 days ending yesterday's workday
+        vals.Push(ReachDay(c.daily, FormatTime(DateAdd(A_Now, -(c.ya + 7 - A_Index), "Days"), "yyyyMMdd"))), any := any || vals[A_Index] >= 0
+    yd :=FormatTime(DateAdd(A_Now, -c.ya, "Days"), "yyyyMMdd"), ok := IniNum(c.daily, yd "_k_confirm"), na := IniNum(c.daily, yd "_k_noanswer")
+    RecapTile(g, ls, x, y, w, 90, "ARE DRIVERS PICKING UP?")
+    if any {
+        pct := (ok + na > 0) ? Round(100 * ok / (ok + na)) : -1
+        ex := {reach: vals, txt: pct < 0 ? "—" : pct "%", sub: (ok + na > 0) ? ok " of " (ok + na) " calls reached" : "no calls that day", days: 7
+            , l0: FormatTime(DateAdd(A_Now, -(c.ya + 6), "Days"), "ddd"), l1: FormatTime(DateAdd(A_Now, -c.ya, "Days"), "ddd")}
+        RecapChart(g, ls, x + 8, y + 22, w - 16, 62, "reach", [vals], [UI_GOOD], ["Reach rate"], [0], 7, ["x:reach"], ex)
+    } else
+        RecapNoData(g, x + 8, y + 22, w - 16, 62)
+    return y + 90 + 12
+}
+
+; Set 3: big number + peak hour / streak badge, heat strip of the week by type.
+RecapDailyLay3(g, ls, x, y, w, c) {
+    col := RecapCol(c.act.col)
+    TileBgPic(g, ls, x, y, w, 60)
+    big := Thou(c.cnt), sz := (StrLen(big) <= 3) ? 24 : (StrLen(big) <= 5) ? 18 : 14     ; long numbers get a smaller font so they never clip
+    g.SetFont("s" sz " w700 c" col, "Segoe UI")
+    ls.Push(g.AddText("x" (x + 12) " y" (y + 8) " w96 h44 +0x200 Background" UI_PANEL, big))
+    ph := RecapPeakHour(c.ya), sk := StatGet("streak")
+    g.SetFont("s9 w700 c" UI_TEXT, "Segoe UI")
+    ls.Push(g.AddText("x" (x + 114) " y" (y + 10) " w" (w - 126) " h18 +0x200 Background" UI_PANEL, c.cnt = 1 ? c.act.one : c.act.many))
+    g.SetFont("s9 w400 c" UI_DIM, "Segoe UI")
+    badge := (ph != "" ? "★ peak hour " ph : "★ a quiet clock")
+    badge .= (sk >= 2) ? "  ·  " sk "-day streak" : ""
+    ls.Push(g.AddText("x" (x + 114) " y" (y + 30) " w" (w - 126) " h18 +0x200 Background" UI_PANEL, badge))
+    y += 68
+    RecapTile(g, ls, x, y, w, 110, "WHICH DAYS WERE HEAVY, BY TYPE")
+    cats := ["rep", "pod", "req", "snz", "typ"], pal := ["4FA3FF", UI_GOOD, "B07CFF", "FF7EB6", "2EC4B6"]
+    ser := [], names := [], tot := [], mets := [], sum := 0
+    xl := []
+    Loop 7
+        xl.Push(FormatTime(DateAdd(A_Now, -(c.ya + 7 - A_Index), "Days"), "ddd"))     ; the 7 days ending yesterday's workday
+    xl[7] := "Yest"
+    for cat in cats {
+        s := [], t := 0
+        Loop 7 {
+            v := IniNum(c.daily, FormatTime(DateAdd(A_Now, -(c.ya + 7 - A_Index), "Days"), "yyyyMMdd") "_" cat)
+            s.Push(v), t += v
+        }
+        ser.Push(s), names.Push(TileMetricName("c:" cat)), tot.Push(t), mets.Push("c:" cat), sum += t
+    }
+    if (sum > 0)
+        RecapChart(g, ls, x + 8, y + 22, w - 16, 82, "heat", ser, pal, names, tot, 7, mets, {xl: xl})
+    else
+        RecapNoData(g, x + 8, y + 22, w - 16, 82)
+    return y + 110 + 12
+}
+
 RecapDailyClick(*) {
     RecapDailyClose()
     RecapOpenHome()
@@ -7207,8 +7486,8 @@ TileChartBmp(wl, hl, typ, ser, cols, names, tot, n, mets, curTot, prevTot, ex :=
             if (sh2 >= 12 && sw2 >= 30 && nv >= 2) {
                 GdipSeg(gfx, argb(dimC, 55), 1, sx, sy, sx + sw2, sy)
                 GdipSeg(gfx, argb(dimC, 55), 1, sx, sy + sh2, sx + sw2, sy + sh2)
-                GdipTxt(tx, TileDayLbl(1, nv), sx, sy + sh2 + 1, 60, 14, dimC, 9, false, 0)
-                GdipTxt(tx, "Today", sx + sw2 - 60, sy + sh2 + 1, 60, 14, dimC, 9, false, 2)
+                GdipTxt(tx, ex.HasProp("l0") ? ex.l0 : TileDayLbl(1, nv), sx, sy + sh2 + 1, 60, 14, dimC, 9, false, 0)
+                GdipTxt(tx, ex.HasProp("l1") ? ex.l1 : "Today", sx + sw2 - 60, sy + sh2 + 1, 60, 14, dimC, 9, false, 2)
                 prevX := "", prevY := ""
                 for i, v in vals {                     ; days without calls leave a gap
                     px := sx + (i - 1) * sw2 / (nv - 1)
@@ -7266,7 +7545,7 @@ TileChartBmp(wl, hl, typ, ser, cols, names, tot, n, mets, curTot, prevTot, ex :=
             step := Max(1, Ceil(34 / cwd))
             Loop n
                 if (Mod(n - A_Index, step) = 0)
-                    GdipTxt(tx, TileDayLbl(A_Index, n), gx + (A_Index - 0.5) * cwd - 20, h - 14, 40, 14, dimC, 9, false, 1)
+                    GdipTxt(tx, (hasEx && ex.HasProp("xl")) ? ex.xl[A_Index] : TileDayLbl(A_Index, n), gx + (A_Index - 0.5) * cwd - 20, h - 14, 40, 14, dimC, 9, false, 1)
         } else if (typ = "bar") {
             vw := 0, umx := Map()                                      ; umx: biggest bar per unit, so a time bar doesn't flatten counts
             for i, t in tot {
@@ -9859,15 +10138,211 @@ WeatherFetch(pl, cb) {
     }
 }
 
+; ---- call card auto miles + route line: OSRM public server, async like the weather ----
+; Only the two cities' coordinates leave the PC (geocoded by Open-Meteo, cached in WX_GEO).
+; Any failure = nothing changes (one line in the log). Cached per city pair for the session.
+ROUTE_CACHE := Map()          ; "FROM|TO" -> {ok, t, mi, mins, pts}
+RT_H := 104                   ; route picture height (logical px)
+
+; Google polyline (precision 5) -> [[lat, lon], ...]
+RtDecode(s) {
+    pts := [], i := 1, n := StrLen(s), lat := 0, lon := 0
+    while (i <= n) {
+        for k in [1, 2] {
+            sh := 0, res := 0
+            Loop {
+                if (i > n)
+                    return pts
+                b := Ord(SubStr(s, i, 1)) - 63, i++
+                res |= (b & 0x1F) << sh
+                sh += 5
+                if (b < 0x20)
+                    break
+            }
+            v := (res & 1) ? ~(res >> 1) : (res >> 1)
+            if (k = 1)
+                lat += v
+            else
+                lon += v
+        }
+        pts.Push([lat / 100000, lon / 100000])
+    }
+    return pts
+}
+
+; "CITY, ST" x2 -> cb(res) with {mi, mins, pts}, or cb("") when it failed. Returns the job (job.dead := true cancels), or "".
+RouteFetch(from, to, cb) {
+    try {
+        c1 := Trim(RegExReplace(from, "\s+", " ")), c2 := Trim(RegExReplace(to, "\s+", " "))
+        if !RegExMatch(c1, "i)^([^,]+),\s*([A-Z]{2})$", &m1) || !RegExMatch(c2, "i)^([^,]+),\s*([A-Z]{2})$", &m2)
+            return ""
+        cks := [StrUpper(c1), StrUpper(c2)], sts := [m1[2], m2[2]], nms := []
+        for mm in [m1, m2]
+            nms.Push(StrReplace(StrReplace(RegExReplace(mm[1], "[^A-Za-z .'-]", ""), " ", "%20"), "'", "%27"))
+        rk := cks[1] "|" cks[2]
+        if ROUTE_CACHE.Has(rk) {
+            hit := ROUTE_CACHE[rk]
+            if (hit.ok || A_TickCount - hit.t < 600000) {
+                cb(hit.ok ? hit : "")
+                return ""
+            }
+        }
+        job := {t0: A_TickCount, tAll: A_TickCount, req: "", stage: "", dead: false}
+        Next()
+        if (job.stage != "done")
+            SetTimer(Poll, 200)
+        return job
+    } catch as er {
+        Log("route: " er.Message)
+        return ""
+    }
+
+    Go(stage, url) {
+        job.stage := stage, job.t0 := A_TickCount
+        job.req := WxReq(url)
+        if !IsObject(job.req)
+            Got(stage, false, "")
+    }
+    Next() {
+        loop 2 {
+            gi := A_Index
+            ga := WX_GEO.Has(cks[gi]) ? WX_GEO[cks[gi]] : ""
+            if !(IsObject(ga) && (ga.ok || A_TickCount - ga.t < 600000))
+                return Go("geo" gi, "https://geocoding-api.open-meteo.com/v1/search?name=" nms[gi] "&count=10&language=en&format=json&countryCode=US")
+            if !ga.ok
+                return Fin("", "geocode")
+        }
+        gb := WX_GEO[cks[1]], gc := WX_GEO[cks[2]]
+        ; router.project-osrm.org is a public demo server (light use only): if routing stops working, suspect it first
+        Go("route", "https://router.project-osrm.org/route/v1/driving/" gb.lon "," gb.lat ";" gc.lon "," gc.lat "?overview=simplified&geometries=polyline")
+    }
+    Got(stage, ok, txt) {
+        job.req := ""
+        if (SubStr(stage, 1, 3) = "geo") {
+            gi2 := SubStr(stage, 4) + 0
+            gr := ok ? WxParseGeo(txt, sts[gi2]) : ""
+            WX_GEO[cks[gi2]] := IsObject(gr) ? {ok: true, t: A_TickCount, lat: gr.lat, lon: gr.lon} : {ok: false, t: A_TickCount}
+            return IsObject(gr) ? Next() : Fin("", "geocode")
+        }
+        rres := ""
+        if (ok && InStr(txt, '"code":"Ok"') && RegExMatch(txt, '"geometry":"((?:[^"\\]|\\.)*)"', &gm) && RegExMatch(txt, '"duration":([\d.]+),"distance":([\d.]+)', &dm)) {
+            rpts := RtDecode(StrReplace(gm[1], "\\", "\"))
+            if (rpts.Length >= 2)
+                rres := {ok: true, t: A_TickCount, mi: Round(dm[2] / 1609.344), mins: Round(dm[1] / 60), pts: rpts}
+        }
+        Fin(rres, "route")
+    }
+    Fin(rres, why) {
+        SetTimer(Poll, 0)
+        job.stage := "done"
+        if job.dead
+            return
+        ROUTE_CACHE[rk] := IsObject(rres) ? rres : {ok: false, t: A_TickCount}
+        if !IsObject(rres)
+            Log("  call card route: " why " failed (" cks[1] " -> " cks[2] ")")
+        try cb(rres)
+    }
+    Poll() {
+        try {
+            if job.dead {
+                SetTimer(Poll, 0)
+                return
+            }
+            if (A_TickCount - job.tAll > 8000)               ; whole chain capped at 8 s
+                return Fin("", "timeout")
+            if (A_TickCount - job.t0 > 5000 || !IsObject(job.req))
+                return Got(job.stage, false, "")
+            pd := WxDone(job.req)
+            if (pd = 0)
+                return
+            if (pd = 1 && job.req.Status = 200)
+                return Got(job.stage, true, job.req.ResponseText)
+            Got(job.stage, false, "")
+        } catch as pe {
+            SetTimer(Poll, 0)
+            Log("route: " pe.Message)
+        }
+    }
+}
+
+; The route picture (wl x hl logical px) as an HBITMAP: the line, a start and an end dot, two city labels, "≈ mi · h:mm".
+RouteBmp(wl, hl, pts, fromTxt, toTxt, sumTxt) {
+    bg := UI_PANEL
+    cv := GdipCanvas(wl, hl, bg), gfx := cv.gfx
+    tx := {gfx: gfx, ff: 0, sf: []}, err := ""
+    try {
+        DllCall("gdiplus\GdipScaleWorldTransform", "Ptr", gfx, "Float", cv.k, "Float", cv.k, "Int", 0)
+        DllCall("gdiplus\GdipSetTextRenderingHint", "Ptr", gfx, "Int", 4)
+        ff := 0
+        DllCall("gdiplus\GdipCreateFontFamilyFromName", "WStr", "Segoe UI", "Ptr", 0, "Ptr*", &ff)
+        tx.ff := ff
+        Loop 3 {                                       ; left / centre / right, no wrap, "…" when too long
+            sf := 0
+            DllCall("gdiplus\GdipCreateStringFormat", "Int", 0x1000, "Int", 0, "Ptr*", &sf)
+            DllCall("gdiplus\GdipSetStringFormatAlign", "Ptr", sf, "Int", A_Index - 1)
+            DllCall("gdiplus\GdipSetStringFormatLineAlign", "Ptr", sf, "Int", 1)
+            DllCall("gdiplus\GdipSetStringFormatTrimming", "Ptr", sf, "Int", 3)
+            tx.sf.Push(sf)
+        }
+        argb := (hex, a := 255) => (a << 24) | Integer("0x" hex)
+        pad := 12, topB := 20, botB := 20
+        ; labels: start (left), end (right), summary (bottom centre)
+        GdipShape(gfx, argb(UI_GOOD), pad, 7, 7, 7, "e")
+        GdipTxt(tx, fromTxt, pad + 12, 3, wl / 2 - pad - 18, 15, UI_TEXT, 11, true)
+        GdipShape(gfx, argb(UI_GOLD), wl - pad - 7, 7, 7, 7, "e")
+        GdipTxt(tx, toTxt, wl / 2 + 6, 3, wl / 2 - pad - 18, 15, UI_TEXT, 11, true, 2)
+        GdipTxt(tx, sumTxt, 0, hl - botB + 2, wl, 16, UI_DIM, 11, true, 1)
+        ; the line: project lon by cos(lat), fit with the right aspect, centred
+        la0 := 999, la1 := -999
+        for p in pts
+            la0 := Min(la0, p[1]), la1 := Max(la1, p[1])
+        cl := Cos((la0 + la1) / 2 * 0.0174533)
+        x0 := 1e9, x1 := -1e9, y0 := 1e9, y1 := -1e9
+        for p in pts
+            x0 := Min(x0, p[2] * cl), x1 := Max(x1, p[2] * cl), y0 := Min(y0, -p[1]), y1 := Max(y1, -p[1])
+        aw := wl - 2 * pad - 8, ah := hl - topB - botB - 8
+        sc := Min(aw / Max(x1 - x0, 1e-6), ah / Max(y1 - y0, 1e-6))
+        ox := (wl - (x1 - x0) * sc) / 2, oy := topB + 4 + (ah - (y1 - y0) * sc) / 2
+        buf := Buffer(8 * pts.Length)
+        for i, p in pts
+            NumPut("Float", ox + (p[2] * cl - x0) * sc, "Float", oy + (-p[1] - y0) * sc, buf, (i - 1) * 8)
+        pen := 0
+        DllCall("gdiplus\GdipCreatePen1", "UInt", argb(UI_ACCENT), "Float", 3, "Int", 2, "Ptr*", &pen)
+        DllCall("gdiplus\GdipSetPenLineJoin", "Ptr", pen, "Int", 2)
+        DllCall("gdiplus\GdipSetPenStartCap", "Ptr", pen, "Int", 2)
+        DllCall("gdiplus\GdipSetPenEndCap", "Ptr", pen, "Int", 2)
+        DllCall("gdiplus\GdipDrawLines", "Ptr", gfx, "Ptr", pen, "Ptr", buf, "Int", pts.Length)
+        DllCall("gdiplus\GdipDeletePen", "Ptr", pen)
+        sx := NumGet(buf, 0, "Float"), sy := NumGet(buf, 4, "Float")
+        ex := NumGet(buf, (pts.Length - 1) * 8, "Float"), ey := NumGet(buf, (pts.Length - 1) * 8 + 4, "Float")
+        for dt in [[sx, sy, UI_GOOD], [ex, ey, UI_GOLD]] {      ; dot with a ring in the panel colour
+            GdipShape(gfx, argb(bg), dt[1] - 6.5, dt[2] - 6.5, 13, 13, "e")
+            GdipShape(gfx, argb(dt[3]), dt[1] - 4.5, dt[2] - 4.5, 9, 9, "e")
+        }
+    } catch as e
+        err := e
+    for sf in tx.sf
+        DllCall("gdiplus\GdipDeleteStringFormat", "Ptr", sf)
+    if tx.ff
+        DllCall("gdiplus\GdipDeleteFontFamily", "Ptr", tx.ff)
+    if err {
+        DllCall("gdiplus\GdipDeleteGraphics", "Ptr", cv.gfx)
+        DllCall("gdiplus\GdipDisposeImage", "Ptr", cv.bmp)
+        throw err
+    }
+    return GdipFinish(cv, bg)
+}
+
 CallCard(d) {
     st := {ok: false, state: d.status, team: d.team, reopen: false, details: false, eta: "", autoEta: "", inAuto: false
+          , autoMi: "", inMi: false, rtKey: "", rtJob: "", rtPic: "", rtOn: false
           , origCity: Trim(d.HasProp("emptyCity") ? d.emptyCity : ""), origMiles: Trim(d.HasProp("dhMiles") ? d.dhMiles : "")}
     st.you := SameName(d.driver, d.contact) || (d.team && SameName(d.driver2, d.contact))
     W := 640, X := 24, TW := W - 2 * X, half := (TW - 16) // 2
     g := Gui("+AlwaysOnTop -MinimizeBox", "Call card  ·  Load " d.load)
     g.BackColor := UI_BG
     g.MarginX := 0, g.MarginY := 0
-    g.AddText("x0 y0 w" W " h4 Background" UI_ACCENT)
+    topBar := g.AddText("x0 y0 w" W " h4 Background" UI_ACCENT)
     ; header: load + route, then the pickup appointment (delivery details are not shown)
     g.SetFont("s14 w700 c" UI_TEXT, "Segoe UI")
     g.AddText("x" X " y14 w200 +0xC", "Load " d.load)      ; narrow: the weather chips (top right) never overlap it
@@ -9875,7 +10350,13 @@ CallCard(d) {
         g.SetFont("s9 w400 c" UI_DIM, "Segoe UI")
         g.AddText("x" X " y" (44 + (i - 1) * 20) " w66", s[1])
         g.SetFont("s9 w400 c" UI_TEXT, "Segoe UI")
-        g.AddText("x" (X + 70) " y" (44 + (i - 1) * 20) " w" (TW - 70) " +0xC", (s[2].city != "" ? s[2].city : "—") "     " (s[2].when != "" ? s[2].when : "—"))
+        wd := ""                                            ; weekday of the appointment date: "Mon ", "Tue "...
+        try {
+            ct := CardTime(s[2].when)
+            if (ct.date != "" && !RegExMatch(s[2].when, "i)\b(mon|tue|wed|thu|fri|sat|sun)(?:day|sday|nesday|rsday|urday|s|rs)?\b"))     ; already has a day name: no prefix
+                wd := ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][Integer(FormatTime(ct.date, "WDay"))] " "
+        }
+        g.AddText("x" (X + 70) " y" (44 + (i - 1) * 20) " w" (TW - 70) " +0xC", (s[2].city != "" ? s[2].city : "—") "     " (s[2].when != "" ? wd s[2].when : "—"))
     }
     ; weather chips (top right, hidden until the forecast / alert arrives and is worth showing)
     g.SetFont("s8 w700 cFFFFFF", "Segoe UI")
@@ -9961,7 +10442,9 @@ CallCard(d) {
         cx := X + col * (half + 16), ey := y + row * 54
         g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
         isDay := (f[1] = "emptyTime" || f[1] = "eta")
-        g.AddText("x" cx " y" ey " w" (f[1] = "dhMiles" ? half - 115 : f[1] = "emptyTime" ? 82 : f[1] = "eta" ? 66 : half), f[2])
+        fLbl := g.AddText("x" cx " y" ey " w" (f[1] = "dhMiles" ? half - 115 : f[1] = "emptyTime" ? 82 : f[1] = "eta" ? 66 : half), f[2])
+        if (f[1] = "dhMiles")
+            milesLbl := fLbl                              ; shows "≈ auto" while the miles are our estimate
         if isDay {                                        ; day buttons: set the date, keep the time
             g.SetFont("s8 w700 c" UI_ACCENT, "Segoe UI")
             if (f[1] = "emptyTime")                       ; "Now" link: current CT time
@@ -9983,6 +10466,10 @@ CallCard(d) {
             e.OnEvent("Change", RuleCheck)                ; the 50 mi / hour check updates as you type
         if (f[1] = "emptyCity")
             e.OnEvent("Change", CityChanged)              ; new city: the old miles no longer apply
+        if (f[1] = "emptyCity")
+            e.OnEvent("Change", RouteSoon)                ; new city: auto miles + route line after you stop typing
+        if (f[1] = "dhMiles")
+            e.OnEvent("Change", MilesTyped)               ; typing over an estimate makes the miles yours
         if (f[1] = "eta")
             e.OnEvent("LoseFocus", EtaPlus)              ; "+2" -> now + 2 hours
         edits[f[1]] := e
@@ -9992,6 +10479,7 @@ CallCard(d) {
         }
     }
     y += ((fields.Length + 1) // 2) * 54 + 2
+    routeY := y                                           ; the route picture goes here when it arrives (everything below moves down)
     ; one result line: 50 mph check + pickup window check
     g.SetFont("s9 w600 c" UI_DIM, "Segoe UI")
     rule := g.AddText("x" X " y" y " w" (TW - 120) " h34", "")      ; wraps, up to 2 lines
@@ -10026,6 +10514,8 @@ CallCard(d) {
         try WeatherFetch(d.pickup, WxShow.Bind(wxP, dh, "pickup"))
         try WeatherFetch(d.drop, WxShow.Bind(wxD, dh, "delivery"))
     }
+    if (CFG["automiles"] = "On")                         ; auto miles + route line: background, fills in when it arrives
+        SetTimer(RouteGo, -300)
     focusEdit := edits["eta"]                            ; first empty box, in call order
     for k in ["driver", "phone", "truck", "trailer", "emptyCity", "emptyTime", "eta"]
         if (Trim(edits[k].Value) = "") {
@@ -10193,21 +10683,160 @@ CallCard(d) {
     ; Empty city and miles belong together: a new city makes the old miles wrong.
     CityChanged(*) {
         city := Trim(edits["emptyCity"].Value), mi := Trim(edits["dhMiles"].Value)
-        if (city != Trim(st.origCity) && mi = st.origMiles && st.origMiles != "") {
+        if (city != Trim(st.origCity) && ((mi = st.origMiles && st.origMiles != "") || (st.autoMi != "" && mi = st.autoMi))) {
             edits["dhMiles"].Value := ""
+            MilesAuto(false)
             Tint(edits["dhMiles"])
             if (st.autoEta != "" && Trim(edits["eta"].Value) = st.autoEta) {
                 edits["eta"].Value := ""
                 st.autoEta := ""
                 Tint(edits["eta"])
             }
-            ShowNote("Empty city changed - open the map for the new miles", UI_WARN)
+            ShowNote(CFG["automiles"] = "On" ? "Empty city changed - working out the new miles" : "Empty city changed - open the map for the new miles", UI_WARN)
         } else if (city = Trim(st.origCity) && mi = "" && st.origMiles != "") {
             edits["dhMiles"].Value := st.origMiles
             Tint(edits["dhMiles"])
         }
         RuleCheck()
     }
+    ; ---- auto miles + route line ----
+    ; New empty city: the old route is gone at once, the new one is looked up after you stop typing.
+    RouteSoon(*) {
+        if (CFG["automiles"] != "On")
+            return
+        if (st.rtJob != "")
+            try st.rtJob.dead := true
+        st.rtJob := "", st.rtKey := ""
+        RouteShow()
+        SetTimer(RouteGo, -800)
+    }
+    ; Marks the miles box as our estimate (italic accent + "≈ auto" on the label) or as yours again.
+    MilesAuto(on, val := "") {
+        try {
+            edits["dhMiles"].SetFont(on ? "norm s11 italic c" UI_ACCENT : "norm s11 c" UI_TEXT, "Segoe UI")
+            edits["dhMiles"].Redraw()
+            milesLbl.Value := on ? "Miles to pickup  ≈ auto" : "Miles to pickup"
+        }
+        st.autoMi := on ? val : ""
+    }
+    MilesTyped(*) {
+        if (st.inMi || st.autoMi = "")
+            return
+        if (Trim(edits["dhMiles"].Value) != st.autoMi)
+            MilesAuto(false)
+    }
+    RouteSetMiles(n) {
+        st.inMi := true
+        try {
+            edits["dhMiles"].Value := n
+            Tint(edits["dhMiles"])
+            MilesAuto(true, String(n))
+        }
+        st.inMi := false
+        RuleCheck()                                       ; the ETA estimate follows the miles
+    }
+    RouteGo() {
+        if (CFG["automiles"] != "On" || !WinExist("ahk_id " dh))
+            return
+        try {
+            rtFrom := Trim(edits["emptyCity"].Value), rtTo := Trim(d.pickup.city), rtMi := Trim(edits["dhMiles"].Value)
+            if (st.rtJob != "")
+                try st.rtJob.dead := true
+            st.rtJob := ""
+            if !(rtMi = "" || (st.autoMi != "" && rtMi = st.autoMi))
+                return                                    ; the miles are yours: leave them alone
+            if (rtFrom = "" || rtTo = "")
+                return RouteShow()
+            if SameCity(rtFrom, rtTo) {                   ; already there: 0 miles, no map
+                RouteShow()
+                if (rtMi = "") {
+                    RouteSetMiles(0)
+                    ShowNote("Same city as the pickup: 0 miles", UI_GOOD)
+                }
+                return
+            }
+            if !(RegExMatch(rtFrom, "i)^[^,]+,\s*[A-Z]{2}$") && RegExMatch(rtTo, "i)^[^,]+,\s*[A-Z]{2}$"))
+                return RouteShow()
+            st.rtKey := StrUpper(rtFrom) "|" StrUpper(rtTo)
+            st.rtJob := RouteFetch(rtFrom, rtTo, RouteArrived.Bind(st.rtKey, rtFrom, rtTo))
+        } catch as rtErr
+            Log("route: " rtErr.Message)
+    }
+    ; The answer: fill the miles (as an estimate) and draw the line. Ignored if the card closed,
+    ; the city changed again, or you typed your own miles meanwhile.
+    RouteArrived(key, rtF, rtT, res) {
+        if (key != st.rtKey || !WinExist("ahk_id " dh) || !IsObject(res))
+            return
+        try {
+            cur2 := Trim(edits["dhMiles"].Value)
+            if !(cur2 = "" || (st.autoMi != "" && cur2 = st.autoMi))
+                return
+            RouteSetMiles(res.mi)
+            RouteShow(res, rtF, rtT)
+            Log("  call card route: " res.mi " mi, " res.mins " min")
+        } catch as rtErr
+            Log("route: " rtErr.Message)
+    }
+    ; Shows (or, with no result, hides) the route picture; the rows below move down / up and the card grows / shrinks.
+    RouteShow(res := "", rtF := "", rtT := "") {
+        try {
+            if IsObject(res) {
+                sumTxt := "≈ " res.mi " mi  ·  " (res.mins // 60) ":" Format("{:02}", Mod(res.mins, 60))
+                hbm := RouteBmp(TW, RT_H, res.pts, "Empty: " rtF, "Pickup: " rtT, sumTxt)
+                if !hbm
+                    return
+                if !IsObject(st.rtPic) {
+                    RouteShift(true)
+                    st.rtPic := g.AddPicture("x" X " y" routeY " w" TW " h" RT_H, "HBITMAP:" hbm)
+                    st.rtOn := true
+                } else {
+                    if !st.rtOn {
+                        RouteShift(true)
+                        st.rtPic.Visible := true
+                        st.rtOn := true
+                    }
+                    old := 0
+                    try old := SendMessage(0x172, 0, hbm, st.rtPic.Hwnd)      ; STM_SETIMAGE: free the one it hands back
+                    if (old && old != hbm)
+                        DllCall("DeleteObject", "Ptr", old)
+                    cur3 := 0
+                    try cur3 := SendMessage(0x173, 0, 0, st.rtPic.Hwnd)       ; STM_GETIMAGE
+                    if (cur3 != hbm)
+                        DllCall("DeleteObject", "Ptr", hbm)
+                }
+            } else if st.rtOn {
+                st.rtPic.Visible := false
+                RouteShift(false)
+                st.rtOn := false
+            }
+        } catch as rtErr
+            Log("route: " rtErr.Message)
+    }
+    ; Moves every control from the route row down (or back up) and resizes the card to match.
+    RouteShift(down) {
+        topBar.GetPos(, , &bw)
+        k2 := bw / W                                      ; GetPos / Move units per logical px (1 at 100%)
+        dy := Round((RT_H + 8) * k2) * (down ? 1 : -1)
+        lim := Round(routeY * k2) - 1
+        for rtHw, rtCtl in g {
+            if (IsObject(st.rtPic) && rtHw = st.rtPic.Hwnd)
+                continue
+            rtCtl.GetPos(, &cy)
+            if (cy >= lim)
+                rtCtl.Move(, cy + dy)
+        }
+        H += (RT_H + 8) * (down ? 1 : -1)
+        g.Show("w" W " h" H " NA")
+        try {                                             ; grown past the bottom of the screen: move it up (screen pixels)
+            FrontScreen(&rl, &rt, &rr, &rb)
+            WinGetPos(&rwx, &rwy, , &rwh, "ahk_id " dh)
+            if (rwy + rwh > rb)
+                WinMove(rwx, Max(rt, rb - rwh), , , "ahk_id " dh)
+        }
+        if THEME_GLASS
+            try GlassApply(dh)                            ; the see-through picture follows the new size
+    }
+
     ; Our rule: a driver covers 50 miles per hour. Miles / 50 = hours needed;
     ; that has to match the time between empty and the ETA, or we check why.
     RuleCheck(*) {
@@ -11465,12 +12094,20 @@ CardTime(txt) {
     yr := SubStr(ZoneNow("CT"), 1, 4)
     mons := Map("jan", 1, "feb", 2, "mar", 3, "apr", 4, "may", 5, "jun", 6, "jul", 7, "aug", 8, "sep", 9, "oct", 10, "nov", 11, "dec", 12)
     try {
-        if RegExMatch(txt, "\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?", &m)
+        noYear := false
+        if RegExMatch(txt, "\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?", &m) {
+            noYear := (m[3] = "")
             r.date := (m[3] != "" ? (StrLen(m[3]) = 2 ? "20" m[3] : m[3]) : yr) Format("{:02}{:02}", m[1], m[2])
-        else if RegExMatch(txt, "i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})\b", &m)
+        } else if RegExMatch(txt, "i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})\b", &m) {
+            noYear := true
             r.date := yr Format("{:02}{:02}", mons[StrLower(m[1])], m[2])
+        }
         if (r.date != "" && !IsTime(r.date))
             r.date := ""
+        else if (noYear && r.date != "" && DateDiff(SubStr(ZoneNow("CT"), 1, 8), r.date, "Days") > 60)     ; no year typed and the date is far behind us (late Dec -> a January pickup): next year
+            r.date := (Integer(yr) + 1) SubStr(r.date, 5)
+        else if (noYear && r.date != "" && DateDiff(r.date, SubStr(ZoneNow("CT"), 1, 8), "Days") > 300)   ; early Jan, "12/30" typed: last year, not next December
+            r.date := (Integer(yr) - 1) SubStr(r.date, 5)
     }
     return r
 }
