@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Fixed:** POD forward (Ctrl+Alt+F) put the carrier's email in *To* when
+  the load had no Primary Contact email. It now reads each contact block on
+  its own and never uses the carrier's or your own address.
+- **Changed:** Fill our system (Ctrl+Alt+V) is more careful on both paths.
+  Every step now waits for its field, reads what is there, skips it if it is
+  already right, otherwise fills it, reads it back and tries once more if it
+  is wrong (text boxes, dropdowns, Empty City, checkboxes). When it is done a
+  small card (no focus steal, closes with ✕, Esc or after about 15 seconds)
+  lists what is done and what you must fill yourself. It never clicks Save.
+- **New:** *Test what the script can read* (Ctrl+Alt+I) also saves
+  `form_scan.txt` in the Haulkey folder: every field, label and checkbox of
+  the page with its position. Typed values are hidden (only length and shape
+  are kept). Send it to the developer to fix a broken Fill.
+
 - **New:** a portable zip: unzip and double-click `Haulkey.exe`, no
   AutoHotkey install needed. *Start with Windows* works with it too.
 - **Changed:** the call card's *Highway ↗* button opens Highway in a new tab

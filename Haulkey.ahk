@@ -1847,6 +1847,7 @@ LogTail(n := 25) {
 FrontReader() {
     static uia := 0
     try StatAtLeast("reader", 1)
+    scanWin := WinExist("A")                         ; the Edge window, for the form scan below
     out := ""
     try {
         if !uia
@@ -1922,6 +1923,7 @@ FrontReader() {
     out .= "`nLAST STEPS:`n" LogTail()
     A_Clipboard := out
     MsgBox(out "`n`n(Copied - paste it to Claude)", "What the script can read", "0x40000")
+    try FormScan(scanWin)                            ; form_scan.txt: every control, values masked
 
     Describe(e) {
         if !e
@@ -1940,6 +1942,131 @@ FrontReader() {
         }
         return "[" typ "] " (StrLen(name) > 90 ? SubStr(name, 1, 90) "…" : name)
     }
+}
+
+; ---- form scan (Ctrl+Alt+I): every control of the page, one line each, to form_scan.txt ----
+; Reads only (nothing is clicked or typed). Values of edits / boxes are MASKED: only the
+; length and the shape (digits -> 9, letters -> x) are written. A Name with digits or "@" too.
+FormScan(hwnd) {
+    static uia := 0
+    types := Map(50020, "Text", 50004, "Edit", 50003, "ComboBox", 50002, "CheckBox", 50000, "Button"
+               , 50008, "List", 50007, "ListItem", 50005, "Hyperlink", 50026, "Group", 50025, "Custom")
+    path := A_ScriptDir "\form_scan.txt"
+    out := "Haulkey form scan " FormatTime(, "yyyy-MM-dd HH:mm") " (values masked: digits 9, letters x)`n"
+        . "type | name | automationId | class | x,y,w,h | offscreen | enabled | toggle | expand | value`n"
+    kept := 0, seen := 0
+    root := 0, cond := 0, arr := 0, n := 0
+    try {
+        if !uia
+            uia := ComObject("{ff48dba4-60ef-4201-aa87-54103eef594e}", "{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}")
+        ComCall(6, uia, "ptr", hwnd, "ptr*", &root)            ; ElementFromHandle
+        ComCall(21, uia, "ptr*", &cond)                        ; CreateTrueCondition
+        ComCall(6, root, "int", 4, "ptr", cond, "ptr*", &arr)  ; FindAll descendants: document order
+        ComCall(3, arr, "int*", &n)
+        Loop Min(n, 25000) {
+            if (kept >= 3000)
+                break
+            e := 0, ct := 0
+            ComCall(4, arr, "int", A_Index - 1, "ptr*", &e)
+            seen++
+            try ComCall(21, e, "int*", &ct)                    ; CurrentControlType
+            if !types.Has(ct) {
+                ObjRelease(e)
+                continue
+            }
+            kept++
+            nm := ScanStr(e, 23), id := ScanStr(e, 29), cls := ScanStr(e, 30)
+            nm := StrReplace(StrReplace(nm, "`r"), "`n", " ")
+            if (nm != "" && !ScanLabelLike(nm))              ; over-mask: only short label-like names stay readable
+                nm := MaskTxt(nm)
+            rc := Buffer(16, 0), off := 0, en := 0
+            try ComCall(43, e, "ptr", rc)
+            try ComCall(38, e, "int*", &off)
+            try ComCall(28, e, "int*", &en)
+            l := NumGet(rc, 0, "Int"), t := NumGet(rc, 4, "Int")
+            tg := "", ex := "", val := ""
+            if (ct = 50002 || ct = 50013) {
+                s := UiaToggleState(e)
+                tg := (s = 1 ? "on" : s = 0 ? "off" : s = 2 ? "indeterminate" : "?")
+            }
+            if (ct = 50003) {
+                try {
+                    pat := 0, s := 0
+                    ComCall(16, e, "int", 10005, "ptr*", &pat)  ; ExpandCollapsePattern
+                    if pat {
+                        ComCall(5, pat, "int*", &s)            ; CurrentExpandCollapseState
+                        ObjRelease(pat)
+                        ex := (s = 0 ? "collapsed" : s = 1 ? "expanded" : s = 2 ? "partial" : "leaf")
+                    }
+                }
+            }
+            if (ct = 50004 || ct = 50003) {
+                val := "[no value pattern]"
+                try {
+                    pat := 0, bs := 0
+                    ComCall(16, e, "int", 10002, "ptr*", &pat) ; ValuePattern
+                    if pat {
+                        ComCall(4, pat, "ptr*", &bs)
+                        v := bs ? StrGet(bs) : ""
+                        if bs
+                            DllCall("OleAut32\SysFreeString", "ptr", bs)
+                        ObjRelease(pat)
+                        val := (v = "") ? "[empty]" : MaskTxt(v)
+                    }
+                }
+            }
+            out .= types[ct] " | " nm " | " id " | " cls " | " l "," t "," (NumGet(rc, 8, "Int") - l) "," (NumGet(rc, 12, "Int") - t)
+                . " | " (off ? "offscreen" : "visible") " | " (en ? "enabled" : "disabled") " | " tg " | " ex " | " val "`n"
+            ObjRelease(e)
+        }
+        out .= "(" kept " elements kept of " seen " scanned" (kept >= 3000 ? ", capped" : "") ")`n"
+    } catch as err {
+        out .= "(scan error: " err.Message ")`n"
+    } finally {
+        if arr
+            ObjRelease(arr)
+        if cond
+            ObjRelease(cond)
+        if root
+            ObjRelease(root)
+    }
+    try {
+        try FileDelete(path)
+        FileAppend(out, path, "UTF-8")
+    } catch as err {
+        MsgBox("Couldn't save form_scan.txt: " err.Message, "Form scan", "0x40010")
+        return
+    }
+    Log("form scan: " kept " elements -> form_scan.txt")
+    MsgBox("Form scan saved: form_scan.txt in the Haulkey folder. Check it, then send it to me.", "Form scan", "0x40000")
+    try Run('explorer /select,"' path '"')
+}
+; Short label-like name: up to 4 words, no comma / digit / @ (or ends with ":" or "*" and has no digit / @).
+ScanLabelLike(nm) {
+    if RegExMatch(nm, "[\d@]")
+        return false
+    nm := Trim(nm)
+    if RegExMatch(nm, "[:*]$")
+        return StrLen(nm) <= 80
+    if InStr(nm, ",")
+        return false
+    return StrSplit(nm, [" ", "`t"], " `t").Length <= 4 && StrLen(nm) <= 40
+}
+; A BSTR property of an element by vtable slot (23 name, 29 automation id, 30 class name).
+ScanStr(e, slot) {
+    s := "", b := 0
+    try {
+        ComCall(slot, e, "ptr*", &b)
+        s := b ? StrGet(b) : ""
+        if b
+            DllCall("OleAut32\SysFreeString", "ptr", b)
+    }
+    return s
+}
+; "[12 chars] xxxxx, xx" / "[14 chars] (999) 999-9999": length + shape, never the text.
+MaskTxt(s) {
+    p := RegExReplace(RegExReplace(s, "\d", "9"), "[^\W\d_]", "x")
+    return "[" StrLen(s) " chars] " (StrLen(p) > 60 ? SubStr(p, 1, 60) "…" : p)
 }
 
 ; Forward: Tab from the To field to the message box. Extra attachments add
@@ -6069,8 +6196,10 @@ RecapWeekly(force := false) {
     Log("recap: shown")
     return true
 }
-RecapCardUp(*) => IsObject(RECAP.wgui) || IsObject(RECAP.dgui) || IsObject(HOL.gui)   ; (holiday card shares this Esc)
+RecapCardUp(*) => IsObject(RECAP.wgui) || IsObject(RECAP.dgui) || IsObject(HOL.gui) || IsObject(FILL_CARD.gui)   ; (holiday + fill cards share this Esc)
 RecapEscape() {
+    if IsObject(FILL_CARD.gui)
+        SetTimer(FillCardClose, -10)
     if IsObject(RECAP.wgui)
         SetTimer(() => RecapWeeklyDone("Esc hotkey"), -10)
     if IsObject(RECAP.dgui)
@@ -10305,7 +10434,7 @@ FillSystem() {
         c["phone"] := c["driver"], c["driver"] := ""
     else if RegExMatch(c["driver"], "^[\d\s()+\-.]{7,}$")
         c["driver"] := ""
-    Log("fill values: driver '" c["driver"] "' phone '" c["phone"] "' truck '" c["truck"] "' trailer '" c["trailer"] "'")
+    Log("fill: card has driver " (c["driver"] != "" ? "yes" : "no") ", phone " (c["phone"] != "" ? "yes" : "no") ", truck " (c["truck"] != "" ? "yes" : "no") ", trailer " (c["trailer"] != "" ? "yes" : "no"))
     phone := RegExReplace(c["phone"], "\D")
     if (StrLen(phone) = 11 && SubStr(phone, 1, 1) = "1")
         phone := SubStr(phone, 2)
@@ -10319,6 +10448,8 @@ FillSystem() {
     note := StrReplace(c["note"], "\n", " ")
     A_Clipboard := StrReplace(c["note"], "\n", "`r`n")
     Stat("fill")
+    FillList().Length := 0                                     ; result card: one [field, ok] per step
+    changed := []
     Log("== fill our system, load " c["load"])
 
     ; 1) Carrier Information tab: EDIT, then each box is found by its label
@@ -10329,16 +10460,19 @@ FillSystem() {
             return FillStop("Couldn't find EDIT under Driver Information. Open the Carrier Information tab first.")
         if !WaitBox("i)^Driver\s*1\s*Name\b", 3000)          ; the boxes are there: go (no fixed wait)
             Sleep(400)
-        bad := FormFillMany([["i)^Driver\s*1\s*Name\b", c["driver"]], ["i)^Driver\s*1\s*Phone\b", phone]
-                  , ["i)^Driver\s*2\s*Name\b", c["driver2"]], ["i)^Driver\s*2\s*Phone\b", phone2]
-                  , ["i)^Tractor\s*Number\b", c["truck"]], ["i)^Trailer\s*Number\b", c["trailer"]]])
-        for rx in bad {
-            if InStr(rx, "2") {                          ; no Driver 2 box on this page: carry on, tell you at the end
-                missed2 := true
-                continue
+        ; each box: wait for it, read it, skip if right, else type, read back, retry once
+        bad := ""
+        for sp in [["i)^Driver\s*1\s*Name\b", c["driver"], "text", "Driver 1 Name"], ["i)^Driver\s*1\s*Phone\b", phone, "phone", "Driver 1 Phone"]
+                 , ["i)^Driver\s*2\s*Name\b", c["driver2"], "text", "Driver 2 Name"], ["i)^Driver\s*2\s*Phone\b", phone2, "phone", "Driver 2 Phone"]
+                 , ["i)^Tractor\s*Number\b", c["truck"], "text", "Tractor Number"], ["i)^Trailer\s*Number\b", c["trailer"], "text", "Trailer Number"]]
+            if !FormCheckFill(sp[1], sp[2], sp[3], sp[4], false, changed) {
+                if InStr(sp[4], "Driver 2")              ; no Driver 2 box on this page: carry on, tell you at the end
+                    missed2 := true
+                else
+                    bad .= (bad = "" ? "" : ", ") sp[4]
             }
-            return FillStop("Couldn't find the box for '" RegExReplace(rx, "i\)|\^|\$|\\s\*|\\b", " ") "'. Nothing saved.")
-        }
+        if (bad != "")
+            return FillStop("Couldn't fill " bad ". Nothing saved.")
         page := WinExist("A")
         ans := MsgBox((IsSet(missed2) ? "Couldn't find the Driver 2 boxes - add driver 2 yourself.`n`n" : "") "Driver info is filled in. Check it on the page.`n`nYes = Save, then fill the update`nNo = stop here (nothing saved)"
             , "Fill our system - load " c["load"], "YesNo Iconi 0x40000")
@@ -10356,127 +10490,80 @@ FillSystem() {
     ;    driver is empty (card state "on site") -> Status Update - Checked In,
     ;        ticks Driver Empty and Same as Booked Information, Phone, empty date / time / city, driver info, additional information
     ;    otherwise -> Update Requested, Phone, Dispatcher, Current Status = Awaiting Response
-    OPT := [50007, 50011, 50020, 50000, 50026]                 ; list item / menu item / text / button / group
     Send("4")
     if !WaitLabel("i)^Update\s*Type", 2500) {                ; tab didn't open yet: one more press
         Send("4")
         if !WaitLabel("i)^Update\s*Type", 3000)
             return FillStop(pre "Couldn't find Update Type on the Updates tab - the note is copied.")
     }
-    if !UiaClickWait("i)^Update\s*Type", [50020], "below", 1000)
-        return FillStop(pre "Couldn't open Update Type - the note is copied.")
-    Sleep(500)                                                 ; let the list settle before picking
-    missed := []
     sameBooked := false
     if empty {
-        if !(UiaClickWait("i)Status\s*Update.*Checked\s*In", OPT, "", 2500) || UiaClick("i)^Checked\s*In$", OPT))
-            return FillStop(pre "Couldn't find 'Status Update - Checked In' in the list - the note is copied.")
+        ; -1 = couldn't open / pick at all: stop. 0 = picked but the read-back disagrees: carry on, card says so
+        if (FillDrop("i)^Update\s*Type", "i)Status\s*Update.*Checked\s*In|^Checked\s*In$", "Update Type") = -1)
+            return FillStop(pre "Couldn't set Update Type to 'Status Update - Checked In' - the note is copied.")
         Sleep(600)                                             ; let Front re-render after the pick
         Sleep(800)                                             ; the checkboxes show up after the pick
         ; Driver Empty checkbox (shows up after the pick)
-        tk := UiaTick("i)^Drivers?['’]?s?\s*Empty$")
-        if (tk = 2)
-            missed.Push("check Driver Empty is ticked")
-        else if (tk != 1)
-            missed.Push("Driver Empty")
+        FillCheck("i)^Drivers?['’]?s?\s*Empty$", "Driver Empty")
         Sleep(300)
-        tk := UiaTick("i)Same\s*as\s*Booked")                  ; always ticked: the form autofills, we check it below
-        sameBooked := (tk = 1)                                 ; not ticked for sure: fill every driver field
-        if (tk = 0 || tk = -1)
-            missed.Push("Same as Booked Information")
-        else if (tk = 2)
-            missed.Push("check Same as Booked is ticked")
-        Sleep(300)
+        sameBooked := (FillCheck("i)Same\s*as\s*Booked", "Same as Booked Information") = 1)   ; always ticked: the form autofills, we check it below
+        Sleep(300)                                             ; (not ticked for sure: every driver field is filled)
     } else {
-        if !UiaClickWait("i)^Update\s*Requested$", OPT, "", 2500)
-            return FillStop(pre "Couldn't find 'Update Requested' in the list - the note is copied.")
+        if (FillDrop("i)^Update\s*Type", "i)^Update\s*Requested$", "Update Type") = -1)
+            return FillStop(pre "Couldn't set Update Type to 'Update Requested' - the note is copied.")
         Sleep(600)
     }
 
     ; 3) Contact Method = Phone (both kinds)
-    if UiaClickWait("i)^Contact\s*Method", [50020], "below", 2500) {
-        Sleep(500)                                             ; let the list settle before picking
-        if !UiaClickWait("i)^Phone$", OPT, "", 1500) {
-            SendText("Phone"), Sleep(250), Send("{Enter}")
-        }
-        Sleep(600)
-    } else
-        missed.Push("Contact Method")
+    FillDrop("i)^Contact\s*Method", "i)^Phone$", "Contact Method", "Phone")
 
     if empty {
-        ; 4a) everything else in one go: contact person, when / where empty, driver info
+        ; 4a) everything else: contact person, when / where empty, driver info
         when := EmptyWhen(c["emptyTime"])
-        for rx in FormFillMany([["i)^Contact\s*Person", "Dispatcher"]
-                  , ["i)^(Empty\s*)?Date\b", when.date], ["i)^(Empty\s*)?Time\b", when.time]
-                  ])
-            missed.Push(rx)
+        FormCheckFill("i)^Contact\s*Person", "Dispatcher", "text", "Contact Person", false, changed)
+        FormCheckFill("i)^(Empty\s*)?Date\b", when.date, "date", "Empty Date", false, changed)
+        FormCheckFill("i)^(Empty\s*)?Time\b", when.time, "time", "Empty Time", false, changed)
         ; Empty City is a type-ahead box: type it, wait, then pick the suggestion from the list
-        if (c["emptyCity"] != "") {
-            UiaScrollTo("i)^Empty\s*(City|Location)", [50020, 50004, 50003, 50030])
-            for rx in FormFillMany([["i)^Empty\s*(City|Location)", c["emptyCity"]]])
-                missed.Push(rx)
-            Sleep(3000)                                        ; suggestions take a few seconds
-            cityPart := Trim(StrSplit(c["emptyCity"], ",")[1])
-            cityRx := "i)^" RegExReplace(cityPart, "([\\.*?+\[\](){}|^$])", "\$1")
-            ; only list / menu items: page text (stop address) can start with the same city
-            if (cityPart = "" || !UiaClickWait(cityRx, [50007, 50011], "", 3000))
-                missed.Push("Empty City (pick from the list)")
-            Sleep(600)
-        }
+        if (c["emptyCity"] != "")
+            FillCity("i)^Empty\s*(City|Location)", c["emptyCity"], "Empty City")
         ; "I have confirmed the special services" box under the empty date / time: always ticked
-        SSRX := "i)confirm.*special\s*services|special\s*services.*confirm"
-        UiaScrollTo(SSRX, [50002, 50013, 50020])
-        tk := UiaTick(SSRX)
-        if (tk = 2)
-            missed.Push("check confirmed special services is ticked")
-        else if (tk != 1)
-            missed.Push("tick confirmed special services")
+        FillCheck("i)confirm.*special\s*services|special\s*services.*confirm", "Confirmed special services", true)
         Sleep(300)
         ; Same as Booked autofilled driver, phone, tractor, trailer, equipment: give it time,
         ; then check each against the card and only fix the ones that differ
         ; (everything is filled when the Same as Booked tick didn't work)
         Sleep(1800)
-        changed := []
-        FormCheckFill("i)^Driver\s*1?\s*Name\b", c["driver"], "text", "Driver 1 Name", !sameBooked, changed, missed)
-        FormCheckFill("i)^Driver\s*1?\s*Phone\b", phone, "phone", "Driver 1 Phone", !sameBooked, changed, missed)
+        FormCheckFill("i)^Driver\s*1?\s*Name\b", c["driver"], "text", "Driver 1 Name", !sameBooked, changed)
+        FormCheckFill("i)^Driver\s*1?\s*Phone\b", phone, "phone", "Driver 1 Phone", !sameBooked, changed)
         if (c["team"] = "1") {
-            FormCheckFill("i)^Driver\s*2\s*Name\b", c["driver2"], "text", "Driver 2 Name", !sameBooked, changed, missed)
-            FormCheckFill("i)^Driver\s*2\s*Phone\b", phone2, "phone", "Driver 2 Phone", !sameBooked, changed, missed)
+            FormCheckFill("i)^Driver\s*2\s*Name\b", c["driver2"], "text", "Driver 2 Name", !sameBooked, changed)
+            FormCheckFill("i)^Driver\s*2\s*Phone\b", phone2, "phone", "Driver 2 Phone", !sameBooked, changed)
         }
-        FormCheckFill("i)^Tractor\s*Number\b", c["truck"], "text", "Tractor Number", !sameBooked, changed, missed)
-        FormCheckFill("i)^Trailer\s*Number\b", c["trailer"], "text", "Trailer Number", !sameBooked, changed, missed)
-        FormCheckFill("i)^Equipment", c["equipment"], "equip", "Equipment", !sameBooked, changed, missed)
+        FormCheckFill("i)^Tractor\s*Number\b", c["truck"], "text", "Tractor Number", !sameBooked, changed)
+        FormCheckFill("i)^Trailer\s*Number\b", c["trailer"], "text", "Trailer Number", !sameBooked, changed)
+        FormCheckFill("i)^Equipment", c["equipment"], "equip", "Equipment", !sameBooked, changed)
         chTxt := ""
         for nm in changed
             chTxt .= (chTxt = "" ? "" : ", ") nm
         Log("fill: fields changed after Same as Booked: " (chTxt = "" ? "none" : chTxt))
         ; (Flag Load: skipped on purpose)
     } else {
-        for rx in FormFillMany([["i)^Contact\s*Person", "Dispatcher"]])
-            missed.Push(rx)
+        FormCheckFill("i)^Contact\s*Person", "Dispatcher", "text", "Contact Person", false, changed)
         ; 4b) Current Status: No Answer -> Awaiting Response
-        if UiaClickWait("i)^Current\s*Status", [50020], "below", 1500) {
-            Sleep(500)                                         ; let the list settle before picking
-            if !UiaClickWait("i)^Awaiting\s*Response$", OPT, "", 1500) {
-                SendText("Awaiting"), Sleep(250), Send("{Enter}")
-            }
-            Sleep(600)
-        } else
-            missed.Push("Current Status")
+        FillDrop("i)^Current\s*Status", "i)^Awaiting\s*Response$", "Current Status", "Awaiting")
     }
-    ; Additional Information is at the bottom of the form: scroll to it first (offscreen boxes can't be found)
-    UiaScrollTo("i)^Additional\s*Information", [50020, 50004, 50030, 50003])
-    for rx in FormFillMany([["i)^Additional\s*Information", note]])
-        missed.Push(rx)
+    ; Additional Information is at the bottom of the form (FormCheckFill scrolls to it first)
+    FormCheckFill("i)^Additional\s*Information", note, "note", "Additional Information", false, changed)
     msg :=(empty ? "Driver empty update filled in." : "Update requested filled in.") " Check it and press Save."
-    if missed.Length {
-        lst := ""
-        for m2 in missed
-            lst .= (lst = "" ? "" : ", ") Trim(RegExReplace(RegExReplace(m2, "i\)|\^|\$|\\s\*|\\b|\(|\)|\?|\|", " "), "\s+", " "))
+    lst := ""
+    for it in FillList()
+        if !it[2]
+            lst .= (lst = "" ? "" : ", ") it[1]
+    if (lst != "")
         msg .= "`nFill yourself: " lst
-    }
     Log("fill: " msg)
-    try TrayTip(msg, "Load " c["load"], (missed.Length ? "Iconw" : "Iconi") " Mute")
+    try TrayTip(msg, "Load " c["load"], (lst != "" ? "Iconw" : "Iconi") " Mute")
+    FillCard(msg)
 }
 
 ; ---------- fast + steady form filling ----------
@@ -10630,40 +10717,266 @@ FormBoxFocused(b, n) {
 ; Scrolls to the box, reads what the form shows (after Same as Booked autofilled it),
 ; and types (or picks, for kind "equip") the card value when it is non-blank and
 ; different. force = skip the check and fill. Field names (no values) go to changed.
-FormCheckFill(rx, want, kind, label, force, changed, missed) {
+; READ -> FILL -> CHECK for one text box (kinds: text, phone, date, time, note, equip):
+; waits for the box, scrolls to it, reads it, skips if already right, else types it,
+; reads it back and retries once (refocus, select all, retype, longer wait).
+; Returns true when it is done (or there was nothing to type), false = fill it yourself.
+FormCheckFill(rx, want, kind, label, force, changed) {
     if (Trim(want) = "")
-        return
-    UiaScrollTo(rx, [50020, 50004, 50003, 50030])
+        return true
+    types := [50020, 50004, 50003, 50030]
+    if !WaitBox(rx, 3000)                                    ; slow Front: give the box time to show up
+        Sleep(400)
+    UiaScrollTo(rx, types)
+    rd := "unreadable", how := (kind = "equip" ? "picked" : "typed")
     if !force {
         cur := FormReadValue(rx)
         if cur.ok {
-            a := FormNorm(cur.v, kind), b := FormNorm(want, kind)
-            if (kind = "equip" ? (a != "" && (InStr(a, b) || InStr(b, a))) : (a = b)) {
-                Log("fill: " label " already matches the card")
-                return
-            }
+            rd := "read-ok"
+            if FormSame(cur.v, want, kind)
+                return FillDone(label, true, rd, "skipped")
         }                                                    ; unreadable: filling it is harmless
     }
-    if (kind = "equip") {
-        if !EquipPick(want)
-            missed.Push("Equipment (pick from the list)")
-        else
-            changed.Push(label)
-        return
+    ok := false
+    Loop 2 {
+        if (A_Index = 2) {
+            how := "retried"
+            UiaScrollTo(rx, types)
+            Sleep(900)
+        }
+        if (kind = "equip" ? !EquipPick(want) : FormFillMany([[rx, want]]).Length)
+            continue
+        Sleep(A_Index = 1 ? 400 : 1000)
+        cur := FormReadValue(rx)
+        if !cur.ok {                                         ; can't read it back: trust the typing
+            rd := "unreadable", ok := true
+            break
+        }
+        rd := "read-ok"
+        if FormSame(cur.v, want, kind) {
+            ok := true
+            break
+        }
     }
-    if FormFillMany([[rx, want]]).Length
-        missed.Push(label)
-    else
+    if ok
         changed.Push(label)
+    return FillDone(label, ok, rd, how)
 }
-; Same-value test: phones by digits only (leading 1 dropped), else trimmed + case-insensitive
+; One step of the result card + the log (field name only, never the value).
+FillDone(label, ok, rd, how) {
+    FillList().Push([label, ok])
+    Log("fill step: " label " | read " rd " | " how " | " (ok ? "ok" : "FAIL"))
+    return ok
+}
+FillList() {
+    static a := []
+    return a
+}
+; Same-value test: phones by digits only (leading 1 dropped), dates / times normalized,
+; else trimmed + case-insensitive. equip: either contains the other. city: starts with it.
+FormSame(a, b, kind) {
+    na := FormNorm(a, kind), nb := FormNorm(b, kind)
+    if (kind = "equip")
+        return na != "" && (InStr(na, nb) || InStr(nb, na))
+    if (kind = "city")
+        return nb != "" && InStr(na, nb) = 1
+    if (kind = "note" && StrLen(nb) > 60)                    ; long note: the box may cut / reflow the end
+        return SubStr(na, 1, 60) = SubStr(nb, 1, 60)
+    return na = nb
+}
 FormNorm(s, kind) {
     s := Trim(s)
     if (kind = "phone") {
         d := RegExReplace(s, "\D")
         return (StrLen(d) = 11 && SubStr(d, 1, 1) = "1") ? SubStr(d, 2) : d
     }
+    if (kind = "date" && RegExMatch(s, "(\d{4})-(\d{1,2})-(\d{1,2})", &m))   ; native date input: yyyy-mm-dd
+        return (m[2] + 0) "/" (m[3] + 0) "/" m[1]
+    if (kind = "date" && RegExMatch(s, "(\d{1,2})\D+(\d{1,2})\D+(\d{2,4})", &m))
+        return (m[1] + 0) "/" (m[2] + 0) "/" (StrLen(m[3]) = 2 ? "20" m[3] : m[3])
+    if (kind = "time" && RegExMatch(s, "i)(\d{1,2}):?(\d{2})\s*([ap])?", &m)) {
+        h := m[1] + 0
+        if (m[3] != "" && StrLower(m[3]) = "p" && h < 12)
+            h += 12
+        else if (m[3] != "" && StrLower(m[3]) = "a" && h = 12)
+            h := 0
+        return Format("{:02}{:02}", h, m[2])
+    }
     return StrLower(RegExReplace(s, "\s+", " "))
+}
+
+; Dropdown: waits for its label, reads the shown value, skips if it already matches pickRx,
+; else opens it, clicks the option (typeTxt: typed + Enter if the click fails), reads the
+; shown text back, retries once. Returns 1 = ok, 0 = picked but the read-back disagrees,
+; -1 = couldn't open / pick it at all.
+FillDrop(labelRx, pickRx, label, typeTxt := "") {
+    OPT := [50007, 50011, 50020, 50000, 50026]               ; list item / menu item / text / button / group
+    if !WaitLabel(labelRx, 3000)
+        Sleep(400)
+    UiaScrollTo(labelRx, [50020])
+    rd := "unreadable", how := "picked", ok := false, did := false
+    cur := FormReadValue(labelRx)
+    if cur.ok {
+        rd := "read-ok"
+        if RegExMatch(cur.v, pickRx) {
+            FillDone(label, true, rd, "skipped")
+            return 1
+        }
+    }
+    Loop 2 {
+        if (A_Index = 2) {
+            how := "retried"
+            UiaScrollTo(labelRx, [50020])
+            Sleep(900)
+        }
+        if !UiaClickWait(labelRx, [50020], "below", 2500)
+            continue
+        Sleep(A_Index = 1 ? 500 : 900)                       ; let the list settle before picking
+        picked := UiaClickWait(pickRx, OPT, "", A_Index = 1 ? 2500 : 3500)
+        if (!picked && typeTxt != "") {
+            SendText(typeTxt), Sleep(250), Send("{Enter}")
+            picked := true
+        }
+        Sleep(600)
+        if !picked
+            continue
+        did := true
+        cur := FormReadValue(labelRx)
+        if !cur.ok {                                         ; can't read it back: trust the pick
+            rd := "unreadable", ok := true
+            break
+        }
+        rd := "read-ok"
+        if RegExMatch(cur.v, pickRx) {
+            ok := true
+            break
+        }
+    }
+    FillDone(label, ok, rd, how)
+    return ok ? 1 : (did ? 0 : -1)
+}
+; Type-ahead box (Empty City): types it, waits for the suggestions, clicks the one that starts
+; with the city, reads the box back (should start with the city), retries once with a longer wait.
+FillCity(rx, city, label) {
+    cityPart := Trim(StrSplit(city, ",")[1])
+    if (cityPart = "")
+        return true
+    types := [50020, 50004, 50003, 50030]
+    if !WaitBox(rx, 3000)
+        Sleep(400)
+    UiaScrollTo(rx, types)
+    rd := "unreadable", how := "typed", ok := false
+    cur := FormReadValue(rx)
+    if cur.ok {
+        rd := "read-ok"
+        if FormSame(cur.v, cityPart, "city")
+            return FillDone(label, true, rd, "skipped")
+    }
+    cityRx := "i)^" RegExReplace(cityPart, "([\\.*?+\[\](){}|^$])", "\$1")
+    Loop 2 {
+        if (A_Index = 2) {
+            how := "retried"
+            UiaScrollTo(rx, types)
+            Sleep(900)
+        }
+        if FormFillMany([[rx, city]]).Length                 ; select all + type replaces what was there
+            continue
+        Sleep(A_Index = 1 ? 3000 : 4500)                     ; suggestions take a few seconds
+        ; only list / menu items: page text (stop address) can start with the same city
+        picked := UiaClickWait(cityRx, [50007, 50011], "", A_Index = 1 ? 3000 : 4500)
+        Sleep(600)
+        if !picked
+            continue
+        cur := FormReadValue(rx)
+        if !cur.ok {
+            rd := "unreadable", ok := true
+            break
+        }
+        rd := "read-ok"
+        if FormSame(cur.v, cityPart, "city") {
+            ok := true
+            break
+        }
+    }
+    return FillDone(label, ok, rd, how)
+}
+; Checkbox: waits for it, ticks only if off (UiaTick reads first), reads back, retries once.
+; Returns 1 = on, 2 = clicked but can't read it, 0 / -1 = not found / still off.
+FillCheck(rx, label, scroll := false) {
+    if scroll {
+        WaitUia(rx, [50002, 50013, 50020], 3000)
+        UiaScrollTo(rx, [50002, 50013, 50020])
+    }
+    how := "ticked"
+    tk := UiaTick(rx)
+    if (tk = 2) {                                            ; clicked, state unsure: read it, never click blind twice
+        Sleep(400)
+        st := UiaReadTick(rx, 1000)
+        if (st = 1)
+            tk := 1
+        else if (st = 0)
+            how := "retried", tk := UiaTick(rx, 1500)
+    } else if (tk != 1) {
+        how := "retried"
+        Sleep(700)
+        if scroll
+            UiaScrollTo(rx, [50002, 50013, 50020])
+        tk := UiaTick(rx, 2500)
+    }
+    FillDone(tk = 2 ? label " (check it is ticked)" : label, tk = 1, tk = 2 ? "unreadable" : "read-ok", how)
+    return tk
+}
+
+; ---------- result card: small, no focus steal, ✕ / Esc / ~15 s ----------
+FILL_CARD := {gui: ""}
+FillCardClose(*) {
+    SetTimer(FillCardClose, 0)
+    if IsObject(FILL_CARD.gui) {
+        try FILL_CARD.gui.Destroy()
+        FILL_CARD.gui := ""
+    }
+}
+FillCard(msg := "") {
+    static hk := false
+    FillCardClose()
+    items := FillList()
+    if !items.Length
+        return
+    W := 340, nBad := 0
+    for it in items
+        if !it[2]
+            nBad++
+    g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000")   ; no-activate: Front keeps the keyboard
+    g.BackColor := UI_BG
+    g.MarginX := 0, g.MarginY := 0
+    g.AddText("x0 y0 w" W " h5 Background" (nBad ? UI_WARN : UI_GOOD))
+    g.SetFont("s10 w700 c" UI_TEXT, "Segoe UI")
+    g.AddText("x18 y14 w" (W - 70), "Fill our system")
+    g.SetFont("s11 w700 c" UI_DIM, "Segoe UI")
+    g.AddText("x" (W - 40) " y10 w28 h28 Center +0x200", "✕").OnEvent("Click", FillCardClose)
+    y := 44
+    for it in items {
+        g.SetFont("s9 w400 c" (it[2] ? UI_GOOD : UI_BAD), "Segoe UI")
+        g.AddText("x18 y" y " w" (W - 36) " h20 +0x200", (it[2] ? "✔  " : "✖  ") it[1])
+        y += 21
+    }
+    g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
+    g.AddText("x18 y" (y + 6) " w" (W - 36), nBad ? "✖ = fill it yourself. Check the form, then Save." : "All filled. Check the form, then Save.")
+    H := y + 34
+    Rounded(g.Hwnd)
+    FrontScreen(&l, &t, &r, &b)
+    sh := Round(H * A_ScreenDPI / 96)
+    g.Show("NA x" (l + 20) " y" (b - sh - 20) " w" W " h" H)
+    FILL_CARD.gui := g
+    if !hk {
+        hk := true
+        try {
+            HotIf(RecapCardUp)                               ; the one shared ~Escape handler (RecapEscape)
+            Hotkey("~Escape", (*) => RecapEscape(), "On")
+        }
+        HotIf()
+    }
+    SetTimer(FillCardClose, -15000)
 }
 ; What the box under label rx shows now: {ok, v}. Reads the box's ValuePattern (10002);
 ; else the text shown inside it, or (dropdowns) the text right under the label.
@@ -11351,6 +11664,8 @@ UiaList(uia, root, typ) {
 FillStop(msg) {
     Log("fill: " msg)
     try TrayTip(msg, "Fill our system", "Iconw Mute")
+    if FillList().Length
+        try FillCard(msg)                                      ; what was done before it stopped
 }
 
 ; Finds the first visible element on the active window whose name matches
@@ -12815,6 +13130,28 @@ StartOfBody() {
 ; First capture group of a regex, or "" if no match
 Grab(text, pattern) => RegExMatch(text, pattern, &m) ? m[1] : ""
 
+; The email inside one contact block (e.g. "Primary Contact"): looks only at the next few
+; non-empty lines and stops at the next block label, so an empty block returns "" instead
+; of the next email on the page (the carrier's).
+SectionEmail(raw, labelRx) {
+    if !RegExMatch(raw, "i)(?:^|[\r\n])[ \t]*" labelRx "[ \t]*:?[ \t]*(?=[\r\n]|$)", &m)
+        return ""
+    rest := SubStr(raw, m.Pos + m.Len)
+    stop := "i)^\s*(Ordered\s*By|Primary\s*Contact|Booked\s*By|Carrier\s*(Contact|Information|Id)?|Driver|Dispatch|Shipper|Consignee|Stops?|Pick\s*up|Delivery|Billing|Bill\s*To|Customer|Booking\s*Information|Equipment|Rate|Notes?)\s*:?\s*$"
+    n := 0
+    for line in StrSplit(rest, "`n", "`r") {
+        if (Trim(line) = "")
+            continue
+        if RegExMatch(line, stop)
+            break
+        if RegExMatch(line, "i)\b" EMAIL "\b", &e)
+            return e[1]
+        if (++n >= 4)
+            break
+    }
+    return ""
+}
+
 ; "City, ST" in capitals, found on the line after a label (Origin / Destination)
 City(raw, label) => StrUpper(Trim(Grab(raw, "i)" label "\s*[\r\n]+\s*([A-Z\s]+,\s*[A-Z]{2})")))
 
@@ -12828,8 +13165,8 @@ ParseLoad(raw) {
         email:     Grab(raw, "i)Carrier\s*Contact[\s\S]*?\b" EMAIL "\b"),
         rep:       Grab(raw, "i)Booked\s*By[\s\S]*?\b" EMAIL "\b"),
         ordFull:   StrTitle(Trim(Grab(raw, "i)Ordered\s*By\s*[\r\n]+\s*([^\r\n@]+)"))),
-        ordEmail:  Grab(raw, "i)Ordered\s*By[\s\S]*?\b" EMAIL "\b"),
-        primEmail: Grab(raw, "i)Primary\s*Contact[\s\S]*?\b" EMAIL "\b"),
+        ordEmail:  SectionEmail(raw, "Ordered\s*By"),       ; only inside its own block: an empty block
+        primEmail: SectionEmail(raw, "Primary\s*Contact"),  ; must never grab the carrier's / our email further down
         carrierFull: StrTitle(Trim(Grab(raw, "i)Carrier\s*Contact\s*[\r\n]+\s*([^\r\n@]+)")
                                 || Grab(raw, "i)User\s*Name\s*[\r\n]+\s*([^\r\n@\t]+)"))),   ; EchoDrive email: Booked By > User Name
         carrierId: Grab(raw, "i)Carrier\s*Id\s*[\r\n]+\s*(L\d+)") || Grab(raw, "\((L\d{4,})\)")
@@ -12842,10 +13179,18 @@ ParseLoad(raw) {
 ; Customer addresses: Ordered By + Primary Contact (no blanks, no duplicates)
 CustomerEmails(info) {
     list := []
-    if (info.ordEmail != "")
-        list.Push(info.ordEmail)
-    if (info.primEmail != "" && info.primEmail != info.ordEmail)
-        list.Push(info.primEmail)
+    for addr in [info.ordEmail, info.primEmail] {
+        if (addr = "")
+            continue
+        if (info.HasProp("email") && addr = info.email) || (info.HasProp("rep") && addr = info.rep)
+            continue                                  ; never the carrier's or our own address
+        dup := false
+        for x in list
+            if (x = addr)
+                dup := true
+        if !dup
+            list.Push(addr)
+    }
     return list
 }
 
