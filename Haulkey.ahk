@@ -41,7 +41,7 @@ global HAULKEY_VERSION := "1.0.0"
 ;
 ;  HOTKEYS (Front in Edge). Defaults - change them in Menu > Shortcuts.
 ;   REPLIES (you press send)
-;    Ctrl+Alt+R   Received, thank you (smart: hauling if a POD is there, else update)
+;    Ctrl+Alt+R   Received, thank you: a small card, H = hauling, U = update, Enter = the smart guess
 ;    Ctrl+Alt+E   Received, thank you for the update (manual)
 ;    Ctrl+Alt+C   Call card (thank you for confirming... empty / on site)
 ;    Ctrl+Alt+N   Unreachable: copies a short note for our system (no email)
@@ -57,7 +57,7 @@ global HAULKEY_VERSION := "1.0.0"
 ;   ALL IN ONE
 ;    Ctrl+Alt+X   Picker: button grid of every reply and request (type to filter)
 ;   SNOOZE
-;    Ctrl+Alt+S   Send & snooze (scroll to a tile and stop, goes after 2 s)
+;    Ctrl+Alt+S   Send & snooze (recipients + times on one card: press a number; Enter = last pick)
 ;    Ctrl+Alt+Z   Snooze without a message
 ;
 ;  EXTRAS
@@ -154,7 +154,7 @@ MButton Up::return
 ; ---------- HOTKEYS (Edge only) ----------
 ; These can be changed in Menu > Shortcuts (click a key). Defaults below.
 ; id: [default keys, what it runs, name]
-BINDS_DEF := Map("reply",      ["^!r", (*) => Guarded(PodReply),      "Received, thank you (smart: hauling or update)"]
+BINDS_DEF := Map("reply",      ["^!r", (*) => Guarded(PodReply),      "Received, thank you (pick: hauling or update)"]
                , "replyupd",   ["^!e", (*) => Guarded(UpdateReply),   "Received, thank you for the update (manual)"]
                , "forward",    ["^!f", (*) => Guarded(PodForward),    "Forward the POD"]
                , "sendsnooze", ["^!s", (*) => SnoozeKey(),            "Send & snooze"]
@@ -246,8 +246,8 @@ ReleaseModifiers() {
 ;  HOTKEY ACTIONS
 ; =====================================================================
 
-; Smart reply (Ctrl+Alt+R): reads the open conversation and types "thank you for
-; hauling" when a POD/BOL is there, otherwise "thank you for the update".
+; Received reply (Ctrl+Alt+R): reads the open conversation for a smart guess (hauling when a
+; POD/BOL is there, otherwise update), then a small card lets you pick (Enter = the guess).
 ; Can't read Front = hauling (the old behaviour). Typed only, you press send.
 PodReply() {
     txt := "", files := [], items := 0
@@ -262,12 +262,16 @@ PodReply() {
     kind := ["hauling", "couldn't read the email"]
     if (txt != "")
         kind := ReplyKind(txt, files)
-    key := kind[1] = "update" ? "replyupd" : "reply"
     names := ""
     for f in files
         names .= (names = "" ? "" : ", ") f
     Log("  reply: " kind[1] " | " kind[2] " | items read: " items " | files: " (names = "" ? "none" : names))
-    try TrayTip(kind[1] = "update" ? "No POD found, so: thank you for the update (" kind[2] ")" : (txt = "" ? "Couldn't read the email, so: thank you for hauling" : "POD found, so: thank you for hauling (" kind[2] ")"), "Haulkey", "Iconi Mute")
+    ; you pick: H = hauling, U = update, Enter = the smart guess (highlighted), Esc = nothing typed
+    key := ChooseReply(kind[1] = "update" ? "replyupd" : "reply", kind[2])
+    Log("  reply picked: " (key = "" ? "cancelled" : key))
+    if (key = "")
+        return
+    BackToFront()
     TruckStart("Replying to carrier...", 2)
     OpenReply(KEY_REPLY)                      ; wait for the reply box
     TruckStep("Typing reply...")
@@ -386,12 +390,26 @@ FwdLooksOff(info, list) {
 ; Opens Front's Send & snooze menu. Press 1-4 for a quick pick, or choose
 ; in the menu yourself (Esc, arrows, Enter and clicks work as normal).
 SendSnooze(frontKey := KEY_SEND_SNOOZE) {
-    if (frontKey = KEY_SEND_SNOOZE && !ConfirmSend())   ; this one sends: check who gets it first
-        return
+    ; Send & snooze sends: the recipients go on the snooze card itself and a number key is the OK
+    ; (one key press). Can't read them, or more than 3: the separate recipient box first, as before.
+    rcp := "", defer := false
+    if (frontKey = KEY_SEND_SNOOZE) {
+        rl := DraftRecipients()
+        rcp := SnoozeRecipients(rl)
+        if (rcp = "") {
+            if !ConfirmSend(rl)
+                return
+        } else
+            defer := true                       ; Front's menu opens only after you pick
+    }
     opened := A_TickCount
-    Send(frontKey)
-    SnoozeShow()
-    SnoozeTitle(frontKey = KEY_SNOOZE ? "Snooze  (no message)" : "Send & snooze", UI_TEXT)
+    if !defer
+        Send(frontKey)
+    SnoozeShow(rcp)
+    shownAt := A_TickCount
+    if !defer
+        SnoozeTitle(frontKey = KEY_SNOOZE ? "Snooze  (no message)" : "Send & snooze", UI_TEXT)
+    SNZ.defer := defer
 
     ; Wait for: a number key, the wheel (handled by SnoozeMove / SnoozeConfirm),
     ; Enter on a highlighted tile, or a menu key / other key to pass through
@@ -399,7 +417,7 @@ SendSnooze(frontKey := KEY_SEND_SNOOZE) {
     SNZ.choice := ""
     SNZ.frontPos := 0                       ; where Front's own highlight is (0 = nothing yet)
     SNZ.openedAt := opened
-    ih := InputHook("L1 T6", "{Esc}{Enter}{Up}{Down}{Tab}")
+    ih := InputHook("L1 T" (defer ? 12 : 6), "{Esc}{Enter}{Up}{Down}{Tab}")
     ih.KeyOpt("{LCtrl}{RCtrl}{LAlt}{RAlt}{LShift}{RShift}{LWin}{RWin}", "V")   ; let modifier keys through
     SNZ.ih := ih
     SNZ.waiting := true
@@ -414,17 +432,36 @@ SendSnooze(frontKey := KEY_SEND_SNOOZE) {
         pick := SNZ.choice
     else if (ih.EndReason = "EndKey" && ih.EndKey = "Enter" && SNZ.sel > 0)
         pick := SNOOZE_TILES[SNZ.sel][1]                            ; Enter on the highlighted tile
+    else if (ih.EndReason = "EndKey" && ih.EndKey = "Enter" && SnoozeLastKey() != "")
+        pick := SnoozeLastKey()                                     ; Enter, nothing highlighted: same as last time
     else if (ih.EndReason = "Max" && SNOOZE_PICKS.Has(ih.Input))
         pick := ih.Input                                            ; number key
-    else if (ih.EndReason = "Max" && (GetKeyState("Ctrl") || GetKeyState("Alt"))) {
+    else if (ih.EndReason = "Max" && defer && !(StrLower(ih.Input) = "s" && GetKeyState("Ctrl") && GetKeyState("Alt"))) {
+        pick := ""                                                  ; recipients card: only a 2nd Ctrl+Alt+S counts, not Ctrl+C / AltGr typing
+    } else if (ih.EndReason = "Max" && (GetKeyState("Ctrl") || GetKeyState("Alt"))) {
         ; the "s" of a 2nd Ctrl+Alt+S: confirm the highlight, never type it
         if (SNZ.sel = 0) {
+            SNZ.defer := false
             SnoozeHide()
             return
         }
         pick := SNOOZE_TILES[SNZ.sel][1]
     }
 
+    if (pick != "" && defer && A_TickCount - shownAt < 350) {       ; a key that was already on its way (typing): not a decision
+        Log("  send & snooze: key " pick " came too fast after the card opened, nothing sent")
+        pick := ""
+    }
+    if (pick = "" && defer) {                                       ; nothing was opened in Front: just close
+        SNZ.defer := false
+        if (ih.EndReason = "EndKey" && ih.EndKey = "Escape") {
+            SnoozeStealStart()
+            Stat("stolen")
+        } else
+            SnoozeHide()
+        Log("  send & snooze cancelled on the card (nothing sent)")
+        return
+    }
     if (pick = "") {                                                ; not a pick: hand it to Front
         if (ih.EndReason = "EndKey" && ih.EndKey = "Escape") {
             Send("{Esc}")                                           ; close Front's menu
@@ -447,15 +484,50 @@ SendSnooze(frontKey := KEY_SEND_SNOOZE) {
     if (SNZ.phase != "escape")
         SnoozeEscapeStart()                 ; the truck drives off on every snooze
     SnoozeTitle("Snoozing until " untilText "...", UI_TEXT)
-    if (SNZ.frontPos = 0) {                 ; nothing moved in Front yet: make sure its menu is open
-        left := Round(WAIT_LOAD * 1000) - (A_TickCount - opened)
-        Sleep(Max(left, 300))
-    }
     BackToFront()
+    if defer {                              ; recipients were on the card: open Front's Send & snooze menu now
+        SNZ.defer := false
+        Sleep(150)
+        if !(EDGE_WIN && WinActive("ahk_id " EDGE_WIN) && DraftOpen()) {   ; focus went elsewhere: send nothing, type nothing
+            SnoozeTitle("Front isn't in front with the reply open - nothing sent", UI_WARN)
+            Log("  send & snooze: draft not in front after the pick, nothing sent")
+            SnoozeHideLater(2500)
+            return
+        }
+        rl2 := DraftRecipients()                                      ; still the same email as on the card?
+        same := (rl2.Length = rl.Length)
+        for ln in rl2
+            if (same && ln != rl[A_Index])
+                same := false
+        if !same {
+            SnoozeTitle("A different email is open now - nothing sent", UI_WARN)
+            Log("  send & snooze: recipients changed after the pick, nothing sent")
+            SnoozeHideLater(2500)
+            return
+        }
+        Send(frontKey)
+        opened := A_TickCount
+        SNZ.frontPos := 0
+        Sleep(700)                          ; give the menu time to open (and stop moving) before clicking an option
+    }
 
     ; 1st choice: find the option in Front's real menu by its name and click it
-    ; (works whatever order Front shows them in)
-    if SnoozeClickOption(pick) {
+    ; (works whatever order Front shows them in). No fixed wait: it looks again every
+    ; 150 ms until the menu is there, and gives Front a bit MORE time than before to show it.
+    clicked := false
+    Loop {
+        if SnoozeClickOption(pick) {
+            clicked := true
+            break
+        }
+        if (A_TickCount - opened > Round(WAIT_LOAD * 1000) + 1500 || GetKeyState("Escape", "P"))
+            break
+        Sleep(150)
+    }
+    if (!clicked && GetKeyState("Escape", "P"))
+        return SnoozeAbort()
+    if clicked {
+        try IniWrite(SnoozeUntilName(pick), INI_FILE, "picker", "snoozelast")
         Stat("snooze")
         if foiled
             Stat("foiled")
@@ -463,8 +535,16 @@ SendSnooze(frontKey := KEY_SEND_SNOOZE) {
         SnoozeHideLater(650)
         return
     }
+    if defer {                              ; menu opened by us just now but its option never showed: don't count rows blind
+        Send("{Esc}")
+        SnoozeTitle("Couldn't find " SnoozeUntilName(pick) " in Front's menu - nothing sent", UI_WARN)
+        Log("  send & snooze: option not found after the pick, Esc, nothing sent")
+        SnoozeHideLater(2500)
+        return
+    }
     ; otherwise: Front's highlight usually already followed your scrolling; this
     ; only catches up the difference (number keys, very fast picks). Esc stops it.
+    try IniWrite(SnoozeUntilName(pick), INI_FILE, "picker", "snoozelast")
     diff := SNOOZE_PICKS[pick] - SNZ.frontPos
     Loop Abs(diff) {
         if GetKeyState("Escape", "P")
@@ -507,6 +587,8 @@ SnoozeClickOption(key) {
 ; Moves Front's own menu highlight to the option of this tile, as you scroll,
 ; so when you stop there's nothing left to do but press Enter.
 SnoozeSyncFront(key) {
+    if SNZ.defer                                   ; Front's menu isn't open yet (recipients card): nothing to move
+        return
     try {
         if !SNOOZE_PICKS.Has(key)
             return
@@ -525,6 +607,37 @@ SnoozeUntil(key) {
         if (tile[1] = key)
             return SnoozeWhen(tile[3], true)
     return ""
+}
+
+; The tile's name ("1 hour") for a key
+SnoozeUntilName(key) {
+    for tile in SNOOZE_TILES
+        if (tile[1] = key)
+            return tile[2]
+    return ""
+}
+
+; Key of the tile you picked last time (saved by name, so reordering tiles keeps it), or ""
+SnoozeLastKey() {
+    nm := ""
+    try nm := IniRead(INI_FILE, "picker", "snoozelast", "")
+    for tile in SNOOZE_TILES
+        if (nm != "" && tile[2] = nm)
+            return tile[1]
+    return ""
+}
+
+; Send & snooze: the recipients as one short line for the card ("To  a@x.com  ·  Cc  b@y.com"),
+; or "" when they can't be read or don't fit (then the separate recipient box is used, as before).
+SnoozeRecipients(list) {
+    Log("  send & snooze recipients: " (list.Length ? list.Length : "none read"))
+    if (list.Length = 0 || list.Length > 3)
+        return ""
+    out := ""
+    for line in list
+        out .= (A_Index > 1 ? "   ·   " : "") RegExReplace(Trim(line), "\s+", "  ")
+    out := "Send to   " out
+    return StrLen(out) > 95 ? "" : out              ; must fit the card's 2 lines in full, else the recipient box
 }
 
 SnoozeTitle(text, color) {
@@ -573,8 +686,9 @@ DraftOpen() {
 
 ; Send & snooze sends the email, so first show who it goes to and wait for
 ; Send (Enter) or Cancel (Esc). Returns true only if you chose Send.
-ConfirmSend() {
-    list := DraftRecipients()
+ConfirmSend(list := "") {
+    if !IsObject(list)
+        list := DraftRecipients()
     Log("  send & snooze recipients: " (list.Length ? list.Length : "none read"))
     info := ""
     for line in list
@@ -844,13 +958,16 @@ Detention() {
               . (delivered ? ">> " : "   ") "Receiver  " (info.dest != "" ? info.dest "   " : "") recvAppt
 
     ; One paper sheet for both times (Enter = next / done, Esc = cancel).
-    ; It starts on the side picked above; the switch on the card flips shipper / receiver.
+    ; It starts on the guessed side; the switch on the card flips shipper / receiver.
     sides := Map("SHIPPER", {appt: shipAppt, place: info.origin}, "RECEIVER", {appt: recvAppt, place: info.dest})
     sides[where].appt := appt                          ; (keeps the "Appt / Scheduled" fallback)
-    pod := DetentionCard(where, appt, delivered ? info.dest : info.origin, sides)
+    ; Where was the driver held? Asked once, on the card itself: it opens on the guess
+    ; (receiver once delivered) and the SHIPPER / RECEIVER switch (click, or Ctrl+Tab) changes it. The email names it.
+    pod := DetentionCard(where, appt, sides[where].place, sides)
     if !IsObject(pod)
         return
     where := pod.where, appt := pod.appt
+    Log("  detention at: " where)
     kind := (where = "RECEIVER") ? "delivery" : "pickup"
     arr := pod.arr
     ; No detention if the driver arrived after the appointment window closed
@@ -918,7 +1035,9 @@ Detention() {
 
     ; Pasted as HTML: labels bold, values highlighted yellow,
     ; and the amount requested bold + highlighted so it stands out
-    html := "• <b>Appointment:</b> " . Hl(appt)
+    place := sides.Has(where) ? sides[where].place : ""
+    html := "• <b>Location:</b> " . Hl(place != "" ? place " (" StrTitle(where) ")" : StrTitle(where))   ; same style as the layover request
+          . "<br>• <b>Appointment:</b> " . Hl(appt)
           . "<br>• <b>Arrival:</b> " . Hl(arrShown)
           . "<br>• <b>Departure:</b> " . Hl(depShown)
           . "<br>• <b>Detention Hours:</b> " . Hl(detHrs)
@@ -945,7 +1064,7 @@ LumperRequest() {
     subject := BuildSubject(info, "LUMPER REQUEST" . (info.load != "" ? " - Load #" info.load : ""))
     TruckStart("Lumper request...", 6)
     OpenDraft([CFG["lumpermail"]], "", subject, "", false)   ; no greeting line from OpenDraft: the body has its own
-    TruckStep("Typing lumper request...")
+    TruckStep("Typing Lumper request...")
     SendText("Hello team,")
     Send("{Enter}{Enter}")
     SendText("There is a lumper at the receiver.")
@@ -1746,6 +1865,62 @@ CheckPlace() {
     }
 }
 
+; Small card for Received, thank you: H (or 1) = for hauling, U (or 2) = for the update,
+; Enter = the smart guess (lit up), Esc = cancel. Returns "reply" / "replyupd" / "".
+ChooseReply(guess, why) => ChooseTwo("Received, thank you…", [["H", "for hauling", "reply"], ["U", "for the update", "replyupd"]]
+    , guess, "Guess: " (guess = "reply" ? "hauling" : "update") "  (" why ")")
+
+; One-key card with two choices: opts = [[letter, label, value, small 2nd line (optional)], [...]].
+; The letter (or 1 / 2) picks, Enter = guess (lit up), a click works, Esc / 20 s = "".
+ChooseTwo(title, opts, guess, note := "") {
+    res := {v: ""}
+    W := 380
+    g := Gui("+AlwaysOnTop -Caption +ToolWindow")
+    g.BackColor := UI_BG
+    g.MarginX := 0, g.MarginY := 0
+    g.AddText("x0 y0 w" W " h5 Background" UI_ACCENT)
+    g.SetFont("s12 w600 c" UI_TEXT, "Segoe UI")
+    g.AddText("x24 y18 w" (W - 48) " +0x80", title)
+    bw := (W - 48 - 12) // 2
+    for i, opt in opts {
+        x := 24 + (i - 1) * (bw + 12)
+        on := (opt[3] = guess)
+        g.SetFont("s20 w800 c" (on ? "FFFFFF" : UI_ACCENT), "Segoe UI")
+        k := g.AddText("x" x " y52 w" bw " h40 Center +0x200 Background" (on ? UI_ACCENT : UI_PANEL), opt[1])
+        g.SetFont("s10 w600 c" (on ? "FFFFFF" : UI_TEXT), "Segoe UI")
+        n := g.AddText("x" x " y92 w" bw " h22 Center +0x80 Background" (on ? UI_ACCENT : UI_PANEL), opt[2])
+        g.SetFont("s8 w400 c" (on ? "FFFFFF" : UI_DIM), "Segoe UI")
+        sub := g.AddText("x" x " y114 w" bw " h18 Center +0x80 +0x200 Background" (on ? UI_ACCENT : UI_PANEL), opt.Length >= 4 ? opt[4] : "")
+        k.OnEvent("Click", PickFn(opt[3])), n.OnEvent("Click", PickFn(opt[3])), sub.OnEvent("Click", PickFn(opt[3]))
+    }
+    g.SetFont("s9 w400 c" UI_DIM, "Segoe UI")
+    g.AddText("x24 y140 w" (W - 48) " h32 Center +0x80", note)
+    g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
+    g.AddText("x24 y178 w" (W - 48) " Center", "press " opts[1][1] " or " opts[2][1] "   ·   Enter = the lit one   ·   Esc cancels")
+    g.OnEvent("Escape", (*) => g.Destroy())
+    H := 206
+    Rounded(g.Hwnd)
+    FrontScreen(&l, &t, &r, &b)
+    sw := Round(W * A_ScreenDPI / 96), sh := Round(H * A_ScreenDPI / 96)
+    g.Show("x" (l + (r - l - sw) // 2) " y" (t + (b - t - sh) // 2) " w" W " h" H)
+    CardUp(g.Hwnd)                                       ; Home's page turn waits while this is up
+    GlassPopup(g)                                        ; glass theme: see-through like the menu
+    ih := InputHook("L1 T20", "{Esc}{Enter}{NumpadEnter}")
+    ih.KeyOpt("{LCtrl}{RCtrl}{LAlt}{RAlt}{LShift}{RShift}", "V")
+    ih.Start()
+    while ih.InProgress && WinExist("ahk_id " g.Hwnd) && res.v = ""
+        Sleep(30)
+    key := StrLower(ih.Input), endKey := ih.EndKey
+    ih.Stop()
+    if (res.v = "" && WinExist("ahk_id " g.Hwnd))
+        res.v := (key = StrLower(opts[1][1]) || key = "1") ? opts[1][3] : (key = StrLower(opts[2][1]) || key = "2") ? opts[2][3]
+               : (endKey = "Enter" || endKey = "NumpadEnter") ? guess : ""
+    try g.Destroy()
+    return res.v
+
+    PickFn(v) => (*) => (res.v := v)
+}
+
 ; Small card: E = empty, O = on site (1/2 work too), D = the driver is the
 ; carrier contact ("once you're..."), Esc = cancel. Returns {state, you} or "".
 ChooseState(you := false) {
@@ -1778,6 +1953,7 @@ ChooseState(you := false) {
     FrontScreen(&l, &t, &r, &b)
     sw := Round(W * A_ScreenDPI / 96), sh := Round(H * A_ScreenDPI / 96)
     g.Show("x" (l + (r - l - sw) // 2) " y" (t + (b - t - sh) // 2) " w" W " h" H)
+    CardUp(g.Hwnd)                                       ; Home's page turn waits while this is up
     GlassPopup(g)                                        ; glass theme: see-through like the menu
     Loop {
         ih := InputHook("L1 T20", "{Esc}")
@@ -2225,7 +2401,7 @@ SNOOZE_OPTIONS := [["15 min", 15], ["30 min", 30], ["1 hour", 60], ["2 hours", 1
                  , ["This evening", "this evening"], ["Tomorrow", 0], ["This week", "this week"], ["Next week", "next week"]]
 SNOOZE_DEFAULT := ["15 min|30 min|1 hour|2 hours|Later today|This evening|Tomorrow|This week|Next week", "15 min|30 min|1 hour|2 hours|Later today|Tomorrow"]
 SNOOZE_MAX := 6           ; tiles on the card (4 to 6)
-SNZ := {gui: "", tiles: Map(), sel: 0, choice: "", ih: "", waiting: false, frontPos: 0, openedAt: 0, W: 462
+SNZ := {gui: "", tiles: Map(), sel: 0, choice: "", ih: "", waiting: false, frontPos: 0, openedAt: 0, W: 462, defer: false
       , title: "", robber: "", box: "", truck: "", smoke: "", tree: "", trucker: ""
       , say: "", sayUntil: 0, lastLine: 0, tsay: "", tsayL: 0, tsayR: 0
       , treeX: 0, truckX: 0, truckerX: 0, rStart: 0, rEnd: 0, robX: 0, started: false
@@ -2238,7 +2414,7 @@ RETREAT_MS := 280       ; how long the robber takes to scurry back when you scro
 
 ; What the robber blurts out when you scroll (scares him off). Add your own!
 ROBBER_LINES := ["Didn't see nothin'!", "Just looking!", "Whoa, easy!", "I'll be back...", "Not my truck, officer"
-               , "Nice freight you got...", "Oops, wrong truck", "I was never here", "Relax, I'm the lumper"
+               , "Nice freight you got...", "Oops, wrong truck", "I was never here", "Relax, I'm the Lumper"
                , "Just checking the tires"]
 
 ; Sprite sizes on the card (each art pixel = 2 screen pixels)
@@ -2246,7 +2422,8 @@ SZ := Map("tree", [52, 52], "truck", [96, 48], "robber", [18, 26], "trucker", [1
         , "box", [10, 8], "smoke", [18, 12])
 
 
-SnoozeShow() {
+; rcp = the recipients line for Send & snooze (shown in place of the title, 2 lines), or "".
+SnoozeShow(rcp := "") {
     SnoozeHide()
     SNZ.tok += 1
     n := SNOOZE_TILES.Length, tileW := n > 4 ? 84 : 98, gap := 10
@@ -2260,10 +2437,15 @@ SnoozeShow() {
     g.MarginY := 0
     g.AddText("x0 y0 w" W " h4 Background" UI_ACCENT)                 ; orange strip
 
-    g.SetFont("s12 w600 c" UI_TEXT, "Segoe UI")
-    SNZ.title := g.AddText("x20 y16 w260 +0x80 +0xC", "Send & snooze")
-    g.SetFont("s9 w400 c" UI_DIM, "Segoe UI")
-    g.AddText("x" (W - 180) " y20 w160 Right", "scroll, or press a number")
+    if (rcp != "") {                              ; who it goes to, right on the card: a number confirms the send
+        g.SetFont("s9 w600 c" UI_TEXT, "Segoe UI")
+        SNZ.title := g.AddText("x20 y12 w" (W - 40) " h34 +0x80", rcp)
+    } else {
+        g.SetFont("s12 w600 c" UI_TEXT, "Segoe UI")
+        SNZ.title := g.AddText("x20 y16 w260 +0x80 +0xC", "Send & snooze")
+        g.SetFont("s9 w400 c" UI_DIM, "Segoe UI")
+        g.AddText("x" (W - 180) " y20 w160 Right", "scroll, or press a number")
+    }
 
     SNZ.tiles := Map()
     x := 20
@@ -2281,7 +2463,9 @@ SnoozeShow() {
     }
 
     g.SetFont("s9 w400 c" UI_DIM, "Segoe UI")
-    g.AddText("x20 y142 w" (W - 40) " Center +0x80", "🖱 Scroll to choose   ·   Esc to cancel   ·   " SNOOZE_PHRASES[Random(1, SNOOZE_PHRASES.Length)])
+    lastK := SnoozeLastKey()
+    g.AddText("x20 y142 w" (W - 40) " Center +0x80", (rcp != "" ? "Press a number to send + snooze" : "🖱 Scroll to choose")
+        . (lastK != "" ? "   ·   Enter = " SnoozeUntilName(lastK) : "") "   ·   Esc to cancel")
 
     ; ---- The little scene along the bottom ----
     ; The trucker is having a break at a tree beside his truck; the robber
@@ -2514,7 +2698,7 @@ SnoozeCountdownBody() {
         SNZ.robber.Visible := true
     }
     SayFollow()
-    if (frac >= 1) {
+    if (frac >= 1 && !SNZ.defer) {           ; recipients card: scrolling only highlights, a click / number / Enter sends
         SetTimer(SnoozeCountdown, 0)
         SnoozeConfirm()
     }
@@ -2652,6 +2836,7 @@ SnoozeStealBody() {
 }
 
 SnoozeHide() {
+    SNZ.defer := false
     SetTimer(SnoozeCountdown, 0)
     SetTimer(SnoozeEscape, 0)
     SetTimer(SnoozeSteal, 0)
@@ -2674,7 +2859,7 @@ SnoozeHide() {
 ; [keys, what it does, needs the load summary copied?]  "" keys = section title
 HELP_ROWS := [
     ["", "QUICK REPLIES"],
-    ["@reply", "Received, thank you (smart: hauling or update)", false],
+    ["@reply", "Received, thank you (pick: hauling or update)", false],
     ["@replyupd", "Received, thank you for the update (manual)", false],
     ["@confirm", "Call card (thank you for confirming)", false],
     ["@noanswer", "Unreachable (copies a note for our system)", false],
@@ -2702,7 +2887,7 @@ HELP_ROWS := [
     ["ty", "Thank you", false],
     ["updt", "Can we get an update here?", false],
     ["gtg", "Good to go!", false],
-    ["mt", "empty", false],
+    ["mt", "Empty", false],
 ]
 
 ; ---- settings (saved between restarts) ----
@@ -2714,6 +2899,7 @@ CFG := Map("speed", "Normal", "anim", "On", "snooze", "1.2", "sound", "Off", "st
          , "weather", "On"                               ; call card weather chips (Open-Meteo + NWS alerts)
          , "automiles", "On"                             ; call card: miles + route line from OSRM (only city coordinates leave the PC)
          , "retrymins", "30"                           ; Unreachable note: "try again in N minutes"
+         , "rotate", "On", "pagemins", "10 min"        ; Home pages turn by themselves (rotate On / Off) every N minutes
          , "lumpermail", "", "lumperpay", "EFS")        ; lumper request: where it goes (your ini only) + last "Pay via"
 SPEEDS := Map("Slow", [0.4, 2.5], "Normal", [0.25, 1.5], "Fast", [0.15, 1.0])   ; [short, load] seconds
 
@@ -2723,6 +2909,11 @@ LoadSettings() {
     for key, def in CFG.Clone()
         try CFG[key] := IniRead(INI_FILE, "settings", key, def)
     try PARTY_OFF_DAY := IniRead(INI_FILE, "state", "partyoff", "")
+    if (CFG["pagemins"] = "Off") {                      ; the first page-turn row had "Off": now Rotate Off + a time
+        CFG["rotate"] := "Off", CFG["pagemins"] := "10 min"
+        try IniWrite("Off", INI_FILE, "settings", "rotate")
+        try IniWrite("10 min", INI_FILE, "settings", "pagemins")
+    }
     if (CFG["startup"] = "1" || CFG["startup"] = "0")             ; older settings file
         CFG["startup"] := (CFG["startup"] = "1") ? "On" : "Off"
     if FileExist(OLD_AUTOSTART_LNK) {                ; one-time move to the new shortcut name: new one first
@@ -2785,10 +2976,10 @@ SaveSetting(key, value) {
 
 ; ---- the window ----
 MNU := {gui: "", bd: "", top: "", hov: Map(), fades: Map(), colNow: Map(), tabPos: Map(), tabLine: "", tabLineX: "", tabLineW: 0, tl: "", tlOn: false, max: false, mon: "", W: 900, clockCtl: Map(), userW: 0, userH: 0, vp: "", cg: "", scroll: 0, viewH: 0, Yh: 0, tabH: Map(), clocks: "", hdr: Map(), hoverOn: 0, seg: Map(), startup: "", status: "", pauseBtn: "", tab: "home", tabBtns: Map(), side: false
-       , tabHome: [], custom: false, picker: "", tabShort: [], tabTyping: [], tabAch: [], tabSet: [], party: false, secret: false, ground: 120, big: false
+       , tabHome: [], tabRecap: [], recapDay: [], recapWeek: [], recapH: Map(), recapPill: Map(), recapView: "day", recapArgs: "", leftBottom: 0, custom: false, picker: "", tabShort: [], tabTyping: [], tabAch: [], tabSet: [], party: false, secret: false, ground: 120, big: false
        , truck: "", house: "", flames: [], phase: [], t0: 0, x: 0, parkX: 0, arrivedAt: 0
        , crowd: "", disco: "", lampL: "", lampR: "", stars: []
-       , fork: "", forkAt: 0, forkBase: 0, forkHonked: false, clicks: [], palBase: -1, palCtl: "", tileRects: [], tourMore: "", tourTpl: ""}
+       , fork: "", partyAt: 0, clicks: [], palBase: -1, palCtl: "", tileRects: [], tourMore: "", tourTpl: "", page: 0, scrH: 0, pageAt: 0, quiet: false}
 
 MENU_OLD := ""
 ; Home tab tiles: id -> {name, wide, draw(g, list, x, y, w, h, c)}. TILE_ORDER = order in the picker.
@@ -2807,7 +2998,26 @@ TILE_TEMPLATES := [{code: "D", name: "My day", tiles: "tpl_pace,tpl_reach,tpl_mi
     ; G / H / I: 16 cells each (4 x 4), see the tile sizes in TplDef: l = 2x2, w = 2x1, s = 1x1.
     , {code: "G", name: "Mission control", tiles: "tpl_hero7,tpl_reach,tpl_mix,tpl_pace,hours,tpl_mc_heat"}
     , {code: "H", name: "Heat & rhythm", tiles: "tpl_rh_stack,hours,tpl_wdavg,tpl_rh_heat,tpl_snzrep,tpl_reach30,tpl_latewd"}
-    , {code: "I", name: "Scoreboard", tiles: "streak,bestday,bigdet,saved,tpl_sb_best,tpl_sb_pods,tpl_sb_det,tpl_savedby,tpl_savedtot"}]
+    , {code: "I", name: "Scoreboard", tiles: "streak,bestday,bigdet,saved,tpl_sb_best,tpl_sb_pods,tpl_sb_det,tpl_savedby,tpl_savedtot"}
+    ; J / K: more pages (Dec 2026). J = 4 wide + 4 small (12 cells), K = 2 large + 4 wide (16 cells).
+    , {code: "J", name: "Drivers", tiles: "tpl_reach,tpl_reach30,tpl_latewd,tpl_latedet,calls,detention,bigdet,streak"}
+    , {code: "K", name: "Overview", tiles: "tpl_rh_stack,tpl_hero7,tpl_wkdet,tpl_vsbest,tpl_mc_heat,tpl_rh_heat"}]
+; Home pages (on by default): one ready layout per question, ← → (or a click) to switch.
+; Each page uses a template's tiles (4 columns, packs with no gaps) until you customize it (page_<code>). A template = your own single layout.
+; Every template is a page (short = the name used when the bar is tight).
+HOME_PAGES := [{name: "Today", short: "Today", code: "D"}, {name: "Week", short: "Week", code: "E"}, {name: "Money & time", short: "Money", code: "F"}
+    , {name: "Mission control", short: "Mission", code: "G"}, {name: "Heat & rhythm", short: "Rhythm", code: "H"}, {name: "Records", short: "Records", code: "I"}
+    , {name: "Drivers", short: "Drivers", code: "J"}, {name: "Overview", short: "Overview", code: "K"}]
+HOME_HK := false
+SetTimer(HomeAutoTick, 30000)                          ; Home pages: next page every N minutes (Settings), see HomeAutoTick
+CARD_HWNDS := Map()                                    ; small pick cards that are up (CardUp): the page turn waits for them
+CardUp(hwnd) => CARD_HWNDS[hwnd] := true
+; "+ Add tile" menu groups (one submenu each). A tile in TILE_ORDER but in no group lands under "Other".
+TILE_GROUPS := [{name: "Today", ids: "calls,pods,replies,detention,sincelast,tpl_pace,tpl_reach,tpl_mix,tpl_where,tpl_snzrep"}
+    , {name: "Week", ids: "week,lineweek,types,wkbytype,tpl_wow,tpl_stack,tpl_podweek,tpl_wdavg,tpl_hero7,tpl_mc_heat"}
+    , {name: "Month & trends", ids: "month,linemonth,hours,tpl_reach30,tpl_rh_stack,tpl_rh_heat,tpl_latewd"}
+    , {name: "Money & time", ids: "saved,tpl_cumdet,tpl_latedet,tpl_savedtot,tpl_wkdet,tpl_savedby,tpl_sb_det"}
+    , {name: "Records", ids: "bestday,bigdet,streak,achv,nextach,pallets,tpl_vsbest,tpl_sb_best,tpl_sb_pods"}]
 TILE_ORDER := ["calls", "pods", "replies", "detention", "saved", "bestday", "bigdet", "pallets", "sincelast", "streak", "achv"
              , "month", "week", "hours", "types", "nextach", "lineweek", "linemonth", "wkbytype"
              , "tpl_pace", "tpl_reach", "tpl_mix", "tpl_wow", "tpl_stack", "tpl_cumdet", "tpl_latedet", "tpl_savedtot"
@@ -2946,11 +3156,35 @@ ToggleMenu() {
 ; Hover look for the title buttons (grey, red for exit) + a small tooltip.
 MenuHoverTick() {
     try {
-        if !(IsObject(MNU.gui) && WinActive("ahk_id " MNU.gui.Hwnd)) && !MNU.hoverOn
+        if !(IsObject(MNU.gui) && WinActive("ahk_id " MNU.gui.Hwnd)) && !MNU.hoverOn {
+            if (MNU.HasProp("chartTip") && MNU.chartTip != "")
+                ChartTipHide(), MNU.chartTip := ""        ; you went to Front: the graph's tip goes too
             return                                    ; menu not in use: nothing to check
+        }
         MouseGetPos(, , &win, &ctl, 2)
-        over := (IsObject(MNU.gui) && (win = MNU.gui.Hwnd || (IsObject(MNU.top) && win = MNU.top.Hwnd))
-            && (MNU.hdr.Has(ctl) || MNU.hov.Has(ctl))) ? ctl : 0
+        ; a Home graph under the mouse: its numbers for that day / bar / row in a tooltip
+        inMenu := IsObject(MNU.gui) && (win = MNU.gui.Hwnd || (IsObject(MNU.top) && win = MNU.top.Hwnd))
+        if (IsObject(CHART_TIP) && win = CHART_TIP.Hwnd)
+            return                                    ; the mouse slid onto the card itself: keep it, no blink
+        if (inMenu && MNU.HasProp("chartHov") && MNU.chartHov.Has(ctl)) {
+            if MNU.hoverOn {                          ; came straight from a button: let it fade back first
+                if IsObject(info := HoverInfo(MNU.hoverOn))
+                    FadeTo(info.ctl, info.rest)
+                MNU.hoverOn := 0
+                ToolTip()                              ; the button's own tip goes too
+            }
+            tip := ChartTipText(ctl, MNU.chartHov[ctl])
+            if (tip != MNU.chartTip) {
+                if (tip != "")
+                    ChartTipShow(tip)
+                else
+                    ChartTipHide()
+                MNU.chartTip := tip
+            }
+            return
+        } else if (MNU.HasProp("chartTip") && MNU.chartTip != "")
+            ChartTipHide(), MNU.chartTip := ""
+        over := (inMenu && (MNU.hdr.Has(ctl) || MNU.hov.Has(ctl))) ? ctl : 0
         if (over = MNU.hoverOn)
             return
         if MNU.hoverOn && IsObject(info := HoverInfo(MNU.hoverOn))
@@ -2961,8 +3195,132 @@ MenuHoverTick() {
             FadeTo(info.ctl, info.hot)                ; fades into your color
             if MNU.hdr.Has(over)
                 ToolTip(MNU.hdr[over].tip)
+            else if (MNU.hov.Has(over) && MNU.hov[over].HasProp("tip"))
+                ToolTip(MNU.hov[over].tip)
         }
     }
+}
+
+; The graph's hover card, in Haulkey's look: theme colours, accent bar, rounded corners.
+; First line bold (the day / bar), the values under it. No focus, clicks go through.
+CHART_TIP := ""
+ChartTipShow(text) {
+    global CHART_TIP
+    old := CHART_TIP, g := ""
+    try {
+        lines := StrSplit(text, "`n")
+        g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000 +E0x20")
+        CHART_TIP := g                                       ; (so a slip below never leaves it behind)
+        g.BackColor := UI_BG
+        g.MarginX := 14, g.MarginY := 8
+        g.SetFont("s9 w700 c" UI_TEXT, "Segoe UI")
+        g.AddText("x14 y8 +0x80", lines[1])
+        for i, ln in lines {
+            if (i = 1)
+                continue
+            p := InStr(ln, ":  ")                            ; "PODs:  5": the name dim, the value bright
+            g.SetFont("s9 w400 c" UI_DIM, "Segoe UI")
+            if p {
+                g.AddText("x14 y+3 +0x80", SubStr(ln, 1, p))
+                g.SetFont("s9 w700 c" UI_TEXT, "Segoe UI")
+                g.AddText("x+6 yp +0x80", SubStr(ln, p + 3))
+            } else
+                g.AddText("x14 y+3 +0x80", ln)
+        }
+        g.Show("Hide AutoSize")
+        g.GetClientPos(, , &cw, &ch)
+        g.AddText("x0 y0 w4 h" ch " Background" UI_ACCENT)  ; the accent stripe like the other cards
+        Rounded(g.Hwnd)
+        pt := Buffer(8, 0)
+        DllCall("GetCursorPos", "Ptr", pt)
+        mx := NumGet(pt, 0, "Int"), my := NumGet(pt, 4, "Int")
+        k := A_ScreenDPI / 96, sw := Round(cw * k), sh := Round(ch * k)
+        FrontScreen(&l, &t, &r, &b, true)                    ; the menu's screen
+        x := mx + Round(16 * k), y := my + Round(18 * k)
+        if (x + sw > r)
+            x := mx - sw - Round(10 * k)                     ; no room on the right: left of the mouse
+        if (y + sh > b)
+            y := my - sh - Round(10 * k)                     ; no room below: above it
+        g.Show("NA x" Max(l, x) " y" Max(t, y))
+    } catch {
+        try g.Destroy()
+        CHART_TIP := ""
+    }
+    if IsObject(old)                                         ; the new card is up first: no blink in between
+        try old.Destroy()
+}
+ChartTipHide() {
+    global CHART_TIP
+    if IsObject(CHART_TIP)
+        try CHART_TIP.Destroy()
+    CHART_TIP := ""
+}
+
+; Hover info for a Home graph: which day / bar / row the mouse is on, and its numbers. "" = nothing there.
+ChartTipText(hwnd, c) {
+    rc := Buffer(16, 0), pt := Buffer(8, 0)
+    DllCall("GetWindowRect", "Ptr", hwnd, "Ptr", rc)
+    DllCall("GetCursorPos", "Ptr", pt)
+    rw := NumGet(rc, 8, "Int") - NumGet(rc, 0, "Int"), rh := NumGet(rc, 12, "Int") - NumGet(rc, 4, "Int")
+    if (rw <= 0 || rh <= 0)
+        return ""
+    lx := (NumGet(pt, 0, "Int") - NumGet(rc, 0, "Int")) * c.w / rw     ; mouse in the picture's own (logical) units
+    ly := (NumGet(pt, 4, "Int") - NumGet(rc, 4, "Int")) * c.h / rh
+    n := c.n, typ := c.typ, out := ""
+    dayName := (j) => IsObject(c.xl) ? c.xl[j] : (j = n) ? "Today" : (j = n - 1) ? "Yesterday" : FormatTime(DateAdd(A_Now, j - n, "Days"), "ddd, MMM d")
+    if c.HasProp("px0") && (typ = "line" || typ = "multi" || typ = "area" || typ = "col" || typ = "stack" || typ = "pace" || typ = "wow") {
+        if (lx < c.px0 - 12 || lx > c.px1 + 12 || n < 1)
+            return ""
+        j := c.isCol ? Floor((lx - c.px0) / c.pitch) + 1 : Round((lx - c.px0) / c.pitch) + 1
+        j := Max(1, Min(n, j))
+        out := dayName(j), sum := 0
+        for i, sv in c.ser {
+            if (i > 8) {
+                out .= "`n+" (c.ser.Length - 8) " more"
+                break
+            }
+            if (IsObject(c.len) && c.len.Length >= i && j > c.len[i])
+                continue                                       ; not there yet (later today)
+            out .= "`n" c.names[i] ":  " TileFmt(c.mets[i], sv[j]), sum += sv[j]
+        }
+        if (typ = "stack" && c.ser.Length > 1)
+            out .= "`nTotal:  " TileFmt(c.mets[1], sum)
+        return out
+    }
+    if (typ = "heat" && c.HasProp("gx")) {
+        if (lx < c.gx || ly < 0 || n < 1)
+            return ""
+        j := Max(1, Min(n, Floor((lx - c.gx) / c.cwd) + 1)), i := Floor(ly / c.rowH) + 1
+        if (i < 1 || i > c.mr)
+            return ""
+        return c.names[i] "`n" dayName(j) ":  " TileFmt(c.mets[i], c.ser[i][j])
+    }
+    if (typ = "bar" && c.HasProp("rowH")) {
+        i := Floor(ly / c.rowH) + 1
+        if (i < 1 || i > c.mr)
+            return ""
+        return c.names[i] ":  " TileFmt(c.mets[i], c.tot[i]) (n > 1 ? "`n(last " n " days)" : "")
+    }
+    if (typ = "hours") {                                       ; busiest hours: Mon-Fri rows x 7 AM-6 PM columns
+        col := Floor(lx / ((c.w + 2) / 12)) + 1, row := Floor(ly / ((c.h + 2) / 5)) + 1
+        if (col < 1 || col > 12 || row < 1 || row > 5)
+            return ""
+        hr := col + 6
+        return ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday"][row] "s, " FormatTime("20000101" Format("{:02}", hr) "0000", "h tt") " - " FormatTime("20000101" Format("{:02}", hr + 1) "0000", "h tt")
+             . "`nActions (last 4 weeks):  " Thou(c.grid[row][col])
+    }
+    if (typ = "pie") {
+        total := 0
+        for t in c.tot
+            total += t
+        if (total <= 0)
+            return ""
+        out := "Total:  " TileFmt(c.mets[1], total)
+        for i, t in c.tot
+            out .= "`n" c.names[i] ":  " TileFmt(c.mets[i], t) "  (" Round(100 * t / total) "%)"
+        return out
+    }
+    return ""
 }
 
 ; What a button looks like resting and hovered ("" = selected, it stays as it is).
@@ -2995,7 +3353,10 @@ FadeTick() {
         k := Min(1, (A_TickCount - f.t0) / 150), e := 1 - (1 - k) ** 2
         col := Mix(f.to, f.from, e)
         try {
-            f.ctl.Opt("Background" col " c" f.txt), f.ctl.Redraw()
+            if RND.Has(hw)
+                f.ctl.Opt("c" f.txt), RndColor(hw, col)
+            else
+                f.ctl.Opt("Background" col " c" f.txt), f.ctl.Redraw()
             MNU.colNow[hw] := col
         } catch
             k := 1
@@ -3012,7 +3373,10 @@ ColSet(ctl, bg, txt) {
     try {
         if MNU.fades.Has(ctl.Hwnd)
             MNU.fades.Delete(ctl.Hwnd)
-        ctl.Opt("Background" bg " c" txt), ctl.Redraw()
+        if RND.Has(ctl.Hwnd)                          ; rounded button: repaint its picture, the text stays see-through
+            ctl.Opt("c" txt), RndColor(ctl.Hwnd, bg)
+        else
+            ctl.Opt("Background" bg " c" txt), ctl.Redraw()
         MNU.colNow[ctl.Hwnd] := bg
     }
 }
@@ -3128,7 +3492,7 @@ MenuClockTick() {
         for z, ctl in MNU.clockCtl {
             now := FormatTime(ZoneNow(z), "HH:mm")
             if (ctl.Value != now)
-                ctl.Value := now
+                ctl.Value := now, ctl.Redraw()          ; (see-through text on a rounded picture: repaint, no ghost digits)
         }
     } catch
         SetTimer(MenuClockTick, 0)
@@ -3148,8 +3512,8 @@ HideMenu(keep := false) {
     SetTimer(MenuHoverTick, 0)
     HkClose()                                         ; a pop-up menu goes before the window it belongs to
     ToolTip()
+    ChartTipHide()                                    ; a graph's hover card goes with the menu
     SetTimer(MenuIntroTick, 0)
-    SetTimer(ForkTick, 0)
     if keep {                                         ; rebuild: the old window goes only after the new one is up
         MenuOldKill()                                 ; (a leftover from an earlier failed rebuild)
         MENU_OLD := [MNU.gui, MNU.vp, MNU.cg]
@@ -3164,6 +3528,8 @@ HideMenu(keep := false) {
         if IsObject(MNU.gui)
             MNU.gui.Destroy()
         MNU.gui := ""
+        CV.on := false, CV.intro := "", CV.fork := ""
+        CvRetire(), CvRetire()                        ; window gone: its road picture can go too
     }
     if IsObject(MNU.top)
         try MNU.top.Destroy()
@@ -3205,9 +3571,13 @@ ShowMenuBody(keepSecret) {
         }
     keepCustom := IsObject(MNU.gui) && MNU.custom         ; a rebuild keeps customize mode
     wasOpen := IsObject(MNU.gui)
+    global RND
+    RND := Map()                                          ; rounded buttons of the window being built (the old ones go)
+    oldYard := (wasOpen && IsObject(MNU.yard)) ? MNU.yard : ""   ; a rebuild keeps the yard going (trucks, forklift)
     HideMenu(wasOpen)                                     ; rebuild: the old window stays up until the new one is ready
     if !wasOpen {                                         ; a fresh open (not a rebuild): remember the pallet count for "Unloaded since last time"
         PalOpenMark()
+        MNU.pageAt := A_TickCount                         ; Home pages: the auto-turn wait starts now
         SetTimer(RecapCheck, -1500)                       ; first menu open of the day / week: recap card (once per day / week)
     }
     MNU.secret := secret
@@ -3219,6 +3589,7 @@ ShowMenuBody(keepSecret) {
     else
         FrontScreen(&l, &t, &r, &b, true)
     scrW := Round((r - l) * 96 / A_ScreenDPI), scrH := Round((b - t) * 96 / A_ScreenDPI)
+    MNU.scrH := scrH                                   ; Home pages fit their rows to this
     W := 900, colL := 28, colR := 448, colW := 372
     if MNU.max                      ; full screen: the layout stretches to the whole screen
         W := scrW
@@ -3249,11 +3620,13 @@ ShowMenuBody(keepSecret) {
     wm := g.AddText("x16 y42 w118 h24 Center +0x200 Background" (work ? UI_ACCENT " cFFFFFF" : UI_PANEL " c" UI_DIM)
         , (work ? "●  Work mode" : "○  Work mode"))
     wm.OnEvent("Click", (*) => (SaveSetting("workmode", work ? "Off" : "On"), SetTimer(() => ShowMenu(true), -30)))
+    RoundCtl(wm, 8, "both", work ? UI_ACCENT : UI_PANEL)
     g.SetFont("s10 w600", "Segoe UI")
     MNU.status := g.AddText("x142 y46 w120 +0x80", "")
     g.SetFont("s9 w600", "Segoe UI")
     MNU.endBtn := g.AddText("x270 y42 w110 h24 Center +0x200 Hidden Background" UI_PANEL " c" UI_TEXT, "🎉 End party")   ; shown while the party is on
     MNU.endBtn.OnEvent("Click", (*) => PartyEnd())
+    RoundCtl(MNU.endBtn)
     g.SetFont("s10 w600", "Segoe UI")
     ; US clocks across the top, west to east
     MNU.clockCtl := Map()
@@ -3269,12 +3642,14 @@ ShowMenuBody(keepSecret) {
         cx1 := W - 16, cwid := (cx1 - cx0) // 4
         if !work                                      ; normal layout: the one line sits at the right
             cwid := 86, cx0 := W - 16 - 4 * cwid
-        for i, z in ["PT", "MT", "CT", "ET"] {
-            x := cx0 + (i - 1) * cwid
+        for i, z in ["PT", "MT", "CT", "ET"] {         ; each clock = a rounded chip like the tiles (zone | time, two halves)
+            x := cx0 + (i - 1) * cwid, lw := 28
             g.SetFont("s8 w700 c" UI_DIM, "Segoe UI")
-            g.AddText("x" x " y48 w22", z)
+            zl := g.AddText("x" x " y42 w" lw " h26 Right +0x200 Background" UI_PANEL, z " ")
+            RoundCtl(zl, 8, "left")
             g.SetFont("s11 w700 c" UI_TEXT, "Segoe UI")
-            MNU.clockCtl[z] := g.AddText("x" (x + 22) " y44 w" (cwid - 24), FormatTime(ZoneNow(z), "HH:mm"))
+            MNU.clockCtl[z] := g.AddText("x" (x + lw) " y42 w" (cwid - lw - 6) " h26 Center +0x200 Background" UI_PANEL, FormatTime(ZoneNow(z), "HH:mm"))
+            RoundCtl(MNU.clockCtl[z], 8, "right")
         }
     }
     MNU.clocks := ""
@@ -3322,16 +3697,22 @@ ShowMenuBody(keepSecret) {
     MNU.yard := {trucks: [], pool: [], unl: "", savageUntil: 0, max: yMax}
     Loop yMax + 1                                            ; +1 for the intro truck
         MNU.yard.pool.Push(AddPic(g, "yard_1", W, ground - 24, 48, 24, "Hidden"))
+    if (work || party)                                       ; the party (and work mode) use the separate pictures
+        CvRetire(), CV.on := false, CV.intro := "", CV.fork := ""
+    else
+        CvBuild(g, W, ground, colL)                          ; road scene drawn off-screen in one picture: no blinking
     if work {                                                ; work mode: the scene stays hidden and still
         for c in [MNU.road, MNU.house, MNU.truck]
             c.Visible := false
     } else if !party {
         MNU.yard.adopted := false                            ; trucks start coming once the main truck has parked
         MNU.yard.quick := 0
+        if (IsObject(oldYard) && oldYard.HasProp("adopted") && oldYard.adopted && oldYard.trucks.Length)   ; (empty after a party: start fresh)
+            YardRestore(oldYard)                             ; rebuild: same trucks, same spots, the forklift mid-trip
     }
     g.SetFont("s8 w600 c" UI_TEXT, "Segoe UI")              ; up above the warehouse, clear of the trucks and the forklift
     MNU.knock := g.AddText("x" colL " y" (ground - 50) " w160 h16 Hidden +0x80", "")
-    MNU.forkSay := g.AddText("x" (colL + 90) " y" (ground - 50) " w90 h16 Center +0x200 Hidden Background" UI_PANEL, "You called?")
+    MNU.forkSay := g.AddText("x" (colL + 90) " y" (ground - 50) " w90 h16 Center +0x200 Hidden Background" UI_PANEL, "")
     MNU.big := false
     MNU.ground := ground
     Yh := work ? 80 : ground + 34       ; header height: room for the forklift lane (none in work mode)
@@ -3354,7 +3735,7 @@ ShowMenuBody(keepSecret) {
         divider := g.AddText("x" (colR - 22) " y" Y0 " w1 h10 Background" UI_PANEL " Hidden")
         g.SetFont("s10 w700", "Segoe UI")
         tabs := [["short", "Shortcuts"], ["set", "Settings"]]
-        if (MNU.tab = "ach" || MNU.tab = "home")
+        if (MNU.tab = "ach" || MNU.tab = "home" || MNU.tab = "recap")
             MNU.tab := "short"
         tabW := (W - 28 - colR - (tabs.Length - 1) * 6) // tabs.Length
         for i, tb in tabs {
@@ -3369,24 +3750,30 @@ ShowMenuBody(keepSecret) {
     } else {
         ; sidebar on the left (no top tabs, no underline)
         divider := g.AddText("x" (colL + sideW + 8) " y" Y0 " w1 h10 Background" UI_PANEL)
+        MNU.divider := divider
         g.SetFont("s10 w600", "Segoe UI Emoji")
-        for i, tb in [["home", "🏠", "Home"], ["short", "⌨", "Shortcuts"], ["ach", "🏆", "Achievements"], ["set", "⚙", "Settings"]] {
+        for i, tb in [["home", "🏠", "Home"], ["recap", "📰", "Recaps"], ["short", "⌨", "Shortcuts"], ["ach", "🏆", "Achievements"], ["set", "⚙", "Settings"]] {
             ctl := g.AddText("x" colL " y" (Y0 + (i - 1) * 42) " w" sideW " h36 +0x200", "  " tb[2] "   " tb[3])
             ctl.OnEvent("Click", MenuTabFn(tb[1]))
+            RoundCtl(ctl, 10)                                ; rounded like the tiles
             MNU.tabBtns[tb[1]] := ctl
             MNU.hov[ctl.Hwnd] := {ctl: ctl, kind: "tab", key: tb[1]}
         }
-        leftBottom := Y0 + 4 * 42
+        leftBottom := Y0 + 5 * 42
         top := Y0
     }
-    MNU.tabHome := []
+    MNU.tabHome := [], MNU.tabRecap := [], MNU.recapDay := [], MNU.recapWeek := [], MNU.recapH := Map("day", 0, "week", 0)
+    MNU.leftBottom := leftBottom
     homeBottom := work ? 0 : top + MenuHomeTab(g, cx, top, W - 28 - cx)
+    MNU.recapArgs := work ? "" : [cx, top, W - 28 - cx]   ; the Recaps page is built the first time it's opened (fast rebuilds)
+    recapBottom := (MNU.tab = "recap") ? RecapTabBuild() : 0
     shortBottom := MenuShortcutsTab(g, cx, top, W)
     achBottom := MenuAchievementsTab(g, cx, top, W)
     setBottom := MenuSettingsTab(g, cx, top, W)
     MNU.tabH := Map("home", Max(leftBottom, homeBottom) + 10, "short", Max(leftBottom, shortBottom) + 10
-                  , "ach", Max(leftBottom, achBottom) + 10, "set", Max(leftBottom, setBottom) + 10)
-    contentH := Max(leftBottom, homeBottom, shortBottom, achBottom, setBottom) + 10
+                  , "ach", Max(leftBottom, achBottom) + 10, "set", Max(leftBottom, setBottom) + 10
+                  , "recap", Max(leftBottom, MNU.recapH[MNU.HasProp("recapView") && MNU.recapView = "week" ? "week" : "day"]) + 10)
+    contentH := Max(leftBottom, homeBottom, recapBottom, shortBottom, achBottom, setBottom) + 10
     divider.Move(, , , contentH - 16)
 
     g := hdrG
@@ -3419,13 +3806,26 @@ ShowMenuBody(keepSecret) {
         MNU.x := MNU.parkX, MNU.arrivedAt := A_TickCount - 100000, MNU.t0 := A_TickCount
         try MNU.truck.Move(MNU.parkX, ground - (party ? 32 : 24), 48, party ? 32 : 24)
         try PicSwap(MNU.house, party ? "warehouse_lit_n" : "warehouse_lit", 44, 30)
+        if MNU.yard.HasProp("restored") {                     ; the yard carried over: no second intro truck
+            MNU.truck.Visible := false, CV.intro := ""
+            if (A_TickCount < MNU.yard.savageUntil) {         ; savage mode carries over too: its sign back in place
+                MNU.forkSay.Value := "SAVAGE MODE 🔥"
+                MNU.forkSay.Move(28, , 120)
+            }
+            try YardTickBody()                               ; trucks on the road in the very first frame (no blink)
+            if MNU.yard.HasProp("rate")                      ; (it saw the not-yet-shown window as "in the background")
+                MNU.yard.DeleteProp("rate")                  ; the next tick picks the right speed again
+            SetTimer(YardTick, 40)
+            SetTimer(YardArrive, (MNU.yard.HasProp("quick") && MNU.yard.quick > 0) ? 1800 : YARD_EVERY)
+        }
     }
+    na := MNU.quiet ? " NA" : ""                         ; Home page auto-turn behind another window: don't take the focus
     if MNU.max
-        g.Show("x" l " y" t " w" W " h" H)
+        g.Show("x" l " y" t " w" W " h" H na)
     else if keepPos
-        g.Show("x" Max(l, Min(wx, r - sw)) " y" Max(t, Min(wy, b - sh)) " w" W " h" H)
+        g.Show("x" Max(l, Min(wx, r - sw)) " y" Max(t, Min(wy, b - sh)) " w" W " h" H na)
     else
-        g.Show("x" (l + (r - l - sw) // 2) " y" Max(t, t + (b - t - sh) // 2) " w" W " h" H)
+        g.Show("x" (l + (r - l - sw) // 2) " y" Max(t, t + (b - t - sh) // 2) " w" W " h" H na)
     vp.Show("NA")
     cg.Show("NA")
     DllCall("RedrawWindow", "Ptr", g.Hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x185)   ; paint it fully, then drop the old one
@@ -3533,48 +3933,173 @@ MenuStatsPanel(g, x, y, w) {
     return y + 40
 }
 
+; How many grid rows these tiles take in cols columns (same first-fit packing as MenuHomeTab).
+HomeRowsNeeded(items, cols) {
+    occ := Map(), rows := 0
+    for it in items {
+        sw := Min(it.sw, cols), sh := it.sh, r := 0, col := 0, found := false
+        while !found {
+            col := 0
+            while (col + sw <= cols) {
+                free := true
+                Loop sh {
+                    rr := r + A_Index - 1
+                    Loop sw
+                        if occ.Has(rr "," (col + A_Index - 1))
+                            free := false
+                }
+                if free {
+                    found := true
+                    break
+                }
+                col++
+            }
+            if !found
+                r++
+        }
+        Loop sh {
+            rr := r + A_Index - 1
+            Loop sw
+                occ[rr "," (col + A_Index - 1)] := true
+        }
+        rows := Max(rows, r + sh)
+    }
+    return rows
+}
+
 ; Home tab: a customizable grid of tiles (see TILE_DEFS). Built into MNU.tabHome at
 ; x / y0 with width w. Returns its height. Layout: a grid of cells (about 150 wide, at least
-; 2 columns), gap 10, 134 high; tiles span 1x1, 2x1, 1x2 or 2x2 cells.
+; 2 columns), gap 10, 134 high (pages: 120-134 to fit the screen); tiles span 1x1, 2x1, 1x2 or 2x2 cells.
 MenuHomeTab(g, x, y0, w) {
+    global HOME_HK
     list := MNU.tabHome
-    ids := TilesGet()
+    ids := HomeIds()
+    paged := PagesOn() && !MNU.custom
+    if !HOME_HK {                                       ; ← → page keys, only while HomeArrowsOn says so
+        HOME_HK := true
+        HotIf(HomeArrowsOn)
+        try Hotkey("Left", (*) => HomePage(-1, 0, true), "On")
+        try Hotkey("Right", (*) => HomePage(1, 0, true), "On")
+        HotIf()
+    }
     c := {daily: IniSection("daily"), yk: FormatTime(DateAdd(A_Now, -1, "Days"), "yyyyMMdd")
         , track: Mix(UI_DIM, UI_PANEL, 0.25), custom: MNU.custom, name: "", idx: 0}
     MNU.palCtl := ""
 
-    ; top row: Templates + Customize / Done at the right
-    g.SetFont("s9 w600 c" UI_ACCENT, "Segoe UI")
-    btn := g.AddText("x" (x + w - 90) " y" y0 " w90 h22 Right +0x200 +0x100 Background" UI_BG, MNU.custom ? "Done" : "Customize")
-    btn.OnEvent("Click", (*) => HomeCustomToggle())
-    list.Push(btn)
-    tbtn := g.AddText("x" (x + w - 200) " y" y0 " w100 h22 Right +0x200 +0x100 Background" UI_BG, "Templates")
-    tbtn.OnEvent("Click", (*) => TemplatesMenu())
-    list.Push(tbtn)
-    MNU.tourTpl := tbtn, MNU.tourMore := ""            ; the quick tour points at these
+    ; top row: the page tabs, and a small ✎ at the end that turns customizing on (Done / Reset page while it's on)
+    MNU.tourMore := ""
     if MNU.custom {
+        bx := x + w
+        g.SetFont("s9 w700 cFFFFFF", "Segoe UI")
+        done := g.AddText("x" (bx - 76) " y" (y0 + 3) " w76 h26 Center +0x200 +0x100 Background" UI_ACCENT, "✓  Done")
+        done.OnEvent("Click", (*) => HomeCustomToggle())
+        RoundCtl(done, 8, "both", UI_ACCENT), list.Push(done), bx -= 76 + 8
+        MNU.tourTpl := ""
+        g.SetFont("s9 w700 c" UI_TEXT, "Segoe UI")
+        if !PagesOn() {                                  ; an old one-layout Home: one click brings the pages back
+            pb := g.AddText("x" (bx - 96) " y" (y0 + 3) " w96 h26 Center +0x200 +0x100 Background" UI_PANEL, "Use pages")
+            pb.OnEvent("Click", (*) => (PagesSet(true), MNU.custom := false, SetTimer(HomeRebuild, -20)))
+            RoundCtl(pb), list.Push(pb), bx -= 96 + 8
+        } else if PageCustomized() {                     ; back to the page's own tiles and sizes
+            rb := g.AddText("x" (bx - 104) " y" (y0 + 3) " w104 h26 Center +0x200 +0x100 Background" UI_PANEL, "↺  Reset page")
+            rb.OnEvent("Click", (*) => PageReset())
+            RoundCtl(rb), list.Push(rb), bx -= 104 + 8
+        }
         g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
-        list.Push(g.AddText("x" x " y" y0 " w" (w - 210) " h22 +0x200 Background" UI_BG, "Use ◀ ▶ ✕ to arrange. Click a name to swap. Right-click or ••• to change a tile."))
+        list.Push(g.AddText("x" x " y" (y0 + 3) " w" Max(40, bx - x - 4) " h26 +0x200 +0x80 Background" UI_BG, (PagesOn() ? "Customizing " HOME_PAGES[HomePageIdx()].name ":  " : "") "◀ ▶ ✕ to arrange, click a name to swap, right-click to change."))
+    } else {
+        g.SetFont("s12 w400 c" UI_DIM, "Segoe UI Symbol")
+        eb := g.AddText("x" (x + w - 32) " y" y0 " w32 h32 Center +0x200 +0x100 Background" UI_PANEL, "✎")
+        eb.OnEvent("Click", (*) => HomeCustomToggle())
+        MNU.hov[eb.Hwnd] := {ctl: eb, kind: "btn", tip: "Customize this page"}
+        RoundCtl(eb, 12), list.Push(eb)
+        MNU.tourTpl := eb                              ; the quick tour points at it
+    }
+    if (!MNU.custom && paged) {                         ; page bar: rounded pills from the left edge up to the ✎
+        cur := HomePageIdx(), trackW := w - 40, avail := trackW - 8, gp := 4   ; the pills sit in one rounded track (4 px inside it)
+        ; the roomiest look that fits (measured text): full names + ‹ ›, then short names, then no ‹ › (← → keys still work)
+        nk := "name", arrows := true, widths := []      ; (a for loop's variables reset when it ends: keep the choice outside)
+        for look in [{pad: 18, key: "name", ar: 1}, {pad: 12, key: "short", ar: 1}, {pad: 12, key: "name", ar: 0}, {pad: 8, key: "short", ar: 0}] {
+            nk := look.key, arrows := look.ar, widths := [], tot := arrows ? 2 * (24 + gp) : 0
+            for pg in HOME_PAGES {
+                widths.Push(TextW(pg.%nk%, 9, 700) + look.pad)
+                tot += widths[widths.Length] + gp
+            }
+            tot -= gp
+            if (tot <= avail)
+                break
+        }
+        if (tot > avail) {                              ; a very narrow menu: equal pills that end at the ✎ (long names get cut)
+            n := HOME_PAGES.Length, nk := "short", arrows := false, eq := Max(24, (avail - (n - 1) * gp) // n)
+            widths := []
+            Loop n
+                widths.Push(eq)
+            tot := n * eq + (n - 1) * gp
+        }
+        extra := Max(0, avail - tot), n := HOME_PAGES.Length   ; stretch the pills so the row ends at the ✎
+        Loop n
+            widths[A_Index] += extra // n + (A_Index <= Mod(extra, n) ? 1 : 0)
+        ; one rounded background behind the whole row (added first = drawn first, like a tile under its text),
+        ; so the page tabs read as one group, apart from the ✎
+        trackCol := Mix(UI_ACCENT, UI_PANEL, 0.30)
+        try {
+            trk := g.AddPicture("x" x " y" y0 " w" trackW " h32", "HBITMAP:" RoundBmp(trackW, 32, trackCol, 12, "both", UI_BG))
+            list.Push(trk)
+            RND[trk.Hwnd] := {ctl: trk, pic: trk, w: trackW, h: 32, r: 12, side: "both", col: trackCol, corner: UI_BG, keep: false}   ; (party: night corners too)
+        }
+        px := x + 4, py := y0 + 4
+        g.SetFont("s11 w700 c" UI_TEXT, "Segoe UI")
+        if arrows {
+            pb := g.AddText("x" px " y" py " w24 h24 Center +0x200 +0x100 Background" UI_PANEL, "‹")
+            pb.OnEvent("Click", (*) => HomePage(-1))
+            RoundCtl(pb, 7, "both", UI_PANEL, trackCol), list.Push(pb), px += 24 + gp
+        }
+        for i, pg in HOME_PAGES {
+            on := (i = cur)
+            g.SetFont("s9 " (on ? "w700 cFFFFFF" : "w600 c" UI_TEXT), "Segoe UI")
+            pt := g.AddText("x" px " y" py " w" widths[i] " h24 Center +0x200 +0x100 +0x80 +0x4000 Background" (on ? UI_ACCENT : UI_PANEL), pg.%nk%)   ; 0x4000: "Overv…" if too narrow
+            pt.OnEvent("Click", HomePageFn(i))
+            RoundCtl(pt, 7, "both", on ? UI_ACCENT : UI_PANEL, trackCol), list.Push(pt), px += widths[i] + gp
+        }
+        g.SetFont("s11 w700 c" UI_TEXT, "Segoe UI")
+        if arrows {
+            pn := g.AddText("x" px " y" py " w24 h24 Center +0x200 +0x100 Background" UI_PANEL, "›")
+            pn.OnEvent("Click", (*) => HomePage(1))
+            RoundCtl(pn, 7, "both", UI_PANEL, trackCol), list.Push(pn)
+        }
     }
 
     ; sizes: s 1x1, w 2x1, t 1x2, l 2x2 (TILE_SIZES). Packed first-fit into a grid of equal
     ; cells, so nothing overlaps and the grid always fills the window width.
     items := []
     for id in ids {
-        sz := TILE_SIZES[TileSizeGet(id)]
+        sz := TILE_SIZES[TileSizeGet(id)]               ; (pages: that page's sizes, else the template's)
         items.Push({id: id, sw: sz.sw, sh: sz.sh})
     }
     if MNU.custom
         items.Push({id: "", sw: 1, sh: 1})
 
     gap := 10, uh := 134                               ; uh = height of one cell
+    if paged {                                         ; a page fits the screen: shorter rows when needed (120, or 134 with the hours map)
+        rowsNeed := HomeRowsNeeded(items, 4)
+        availH := (MNU.scrH ? MNU.scrH : A_ScreenHeight * 96 / A_ScreenDPI) - 300   ; the menu's screen, minus header and margins
+        minUh := 120                                   ; charts and legends still read well at 120
+        for tid in ids
+            if (tid = "hours")                         ; the hours heatmap is drawn at a fixed height
+                minUh := 134
+        if (rowsNeed > 0)
+            uh := Max(minUh, Min(134, Floor((availH - 40) / rowsNeed) - gap))
+    }
     cols := Max(2, (w + gap) // 160)                   ; cells are at least ~150 wide
     curIds := StrJoin(ids, ",")
     for t in TILE_TEMPLATES
         if (t.tiles = curIds)
             cols := 4                                  ; a template: always 4 columns, so it never has gaps
+    if PagesOn()
+        cols := 4                                      ; pages are made for 4 columns
     occ := Map(), rows := 0
     MNU.tileRects := []
+    MNU.chartHov := Map(), MNU.chartTip := ""
     g.OnEvent("ContextMenu", HomeContextMenu)          ; right-click a tile: its menu (size, ...)
     for i, it in items {
         sw := Min(it.sw, cols), sh := it.sh
@@ -3606,13 +4131,13 @@ MenuHomeTab(g, x, y0, w) {
         rows := Max(rows, r + sh)
         tx := x + Round(col * (w + gap) / cols)
         tww := Round((col + sw) * (w + gap) / cols) - Round(col * (w + gap) / cols) - gap
-        ty := y0 + 30 + r * (uh + gap), th := sh * uh + (sh - 1) * gap
+        ty := y0 + 40 + r * (uh + gap), th := sh * uh + (sh - 1) * gap   ; (40: the page bar's 32 px track + a gap)
         if (it.id = "") {                              ; "+ Add tile"
             TileBgPic(g, list, tx, ty, tww, th)
             g.SetFont("s10 w400 c" UI_DIM, "Segoe UI")
             add := g.AddText("x" (tx + 6) " y" (ty + 6) " w" (tww - 12) " h" (th - 12) " Center +0x200 +0x100 Background" UI_PANEL, "+  Add tile")
             add.OnEvent("Click", (*) => SetTimer(() => TileAddMenu(), -10))
-            list.Push(add)
+            list.Push(add)                             ; (on a tile: same colour as the tile, no rounding needed)
         } else {
             TileBgPic(g, list, tx, ty, tww, th)
             MNU.tileRects.Push({id: it.id, x: tx, y: ty, w: tww, h: th})
@@ -3625,8 +4150,8 @@ MenuHomeTab(g, x, y0, w) {
                     (d.draw).Call(g, list, tx, ty, tww, th, c)   ; none: the tile's built-in drawing
             }
             if MNU.custom
-                TileControls(g, list, tx, ty, tww, i, ids.Length)
-            else {                                     ; "•••" button: same menu as right-click
+                TileControls(g, list, tx, ty, tww, i, ids.Length, th)
+            else {                                     ; "•••" button: same menu as right-click (pages too)
                 g.SetFont("s8 w700 c" UI_DIM, "Segoe UI")
                 more := g.AddText("x" (tx + tww - 32) " y" (ty + 4) " w26 h22 Center +0x200 +0x100 Background" UI_PANEL, "•••")
                 more.OnEvent("Click", TileMenuFn(it.id))
@@ -3638,7 +4163,7 @@ MenuHomeTab(g, x, y0, w) {
     }
     if IsObject(MNU.palCtl)                            ; "Unloaded since last time" is on screen: keep it ticking
         SetTimer(PalTick, 1000)
-    return 30 + rows * (uh + gap) - gap
+    return 40 + rows * (uh + gap) - gap
 }
 
 ; ---- live pallet tile ("Unloaded since last time") ----
@@ -3950,6 +4475,18 @@ HkTick() {
     }
 }
 
+HkOutsideClick(wParam, lParam, msg, hwnd) {
+    try {
+        if !HkOpen()
+            return
+        root := DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr")
+        for L in HKM.lv
+            if (L.g.Hwnd = root || L.g.Hwnd = hwnd)
+                return                                 ; a click on the menu itself: HkTick handles it
+        HkClose()
+    }
+}
+
 HkLevelAt(mx, my) {
     i := HKM.lv.Length
     while (i >= 1) {
@@ -4119,25 +4656,23 @@ HkWheel(key, *) {
 ; ---- dashboard templates ----
 ; [home] holds the live layout (tiles, size_<id>, type_/metrics_/range_/color_ keys). Applying a
 ; template copies the current [home] into [mylayout] first (unless it already is a template).
-TemplatesMenu() {
-    cur := StrJoin(TilesGet(), ","), items := []
-    for t in TILE_TEMPLATES {
-        if (A_Index = 4)
-            items.Push({sep: true})                    ; the first three, then the picture-heavy ones
-        items.Push({t: t.name, fn: TemplateFn(t.code), chk: (t.tiles = cur)})
-    }
-    items.Push({sep: true})
-    mine := ""
-    try mine := IniRead(INI_FILE, "mylayout", "tiles", "")
-    items.Push({t: "My layout  (restore)", fn: (*) => MyLayoutRestore(), dis: (mine = "")})
-    items.Push({sep: true})
-    items.Push({t: "Last week's recap", fn: (*) => SetTimer(() => RecapWeekly(true), -20)})
-    HkMenu(items)
-}
-
 TemplateFn(code) => (*) => SetTimer(() => TemplateApply(code), -20)
 
+; ✎ > Reset page: back to the page's own tiles and sizes.
+PageReset() {
+    if !(pk := PageKey())
+        return
+    pre := "psize_" SubStr(pk, 6) "_"
+    try for line in StrSplit(IniRead(INI_FILE, "home"), "`n", "`r")
+        if ((p := InStr(line, "=")) && SubStr(line, 1, StrLen(pre)) = pre)
+            try IniDelete(INI_FILE, "home", SubStr(line, 1, p - 1))
+    try IniDelete(INI_FILE, "home", pk)
+    MNU.custom := false
+    SetTimer(HomeRebuild, -20)
+}
+
 TemplateApply(code) {
+    PagesSet(false)                                    ; one layout from now on (Templates > Pages brings the pages back)
     tpl := ""
     for t in TILE_TEMPLATES
         if (t.code = code)
@@ -4177,7 +4712,7 @@ TemplateApply(code) {
 MyLayoutSave() {
     try IniDelete(INI_FILE, "mylayout")
     try for line in StrSplit(IniRead(INI_FILE, "home"), "`n", "`r")
-        if ((p := InStr(line, "=")) && SubStr(line, 1, p - 1) != "tiles")
+        if ((p := InStr(line, "=")) && !RegExMatch(SubStr(line, 1, p - 1), "i)^(tiles|pages|page|page_\w+|psize_\w+)$"))
             IniWrite(SubStr(line, p + 1), INI_FILE, "mylayout", SubStr(line, 1, p - 1))
     try IniWrite(StrJoin(TilesGet(), ","), INI_FILE, "mylayout", "tiles")
 }
@@ -4189,13 +4724,17 @@ MyLayoutRestore() {
         return
     lines := []
     try for line in StrSplit(IniRead(INI_FILE, "mylayout"), "`n", "`r")
-        if (InStr(line, "="))
+        if (InStr(line, "=") && !RegExMatch(line, "i)^(pages|page|page_\w+|psize_\w+)="))
+            lines.Push(line)
+    try for line in StrSplit(IniRead(INI_FILE, "home"), "`n", "`r")   ; your customized pages stay
+        if RegExMatch(line, "i)^(page_\w+|psize_\w+)=")
             lines.Push(line)
     try IniDelete(INI_FILE, "home")
     for line in lines {
         p := InStr(line, "=")
         try IniWrite(SubStr(line, p + 1), INI_FILE, "home", SubStr(line, 1, p - 1))
     }
+    PagesSet(false)                                    ; after the rewrite (it clears [home])
     SetTimer(() => ShowMenu(true), -30)
 }
 
@@ -4224,14 +4763,31 @@ TileBg(wLog, hLog) {
 }
 
 ; ---- tile size + right-click menu ----
+TileSizeDef(id) {
+    d := TILE_DEFS[id]
+    return d.HasProp("size") ? d.size : (d.wide ? "w" : "s")
+}
+
+; Pages on: each page keeps its own sizes (psize_<code>_<id>), else the template size. Pages off: size_<id>.
 TileSizeGet(id) {
     raw := ""
-    try raw := IniRead(INI_FILE, "home", "size_" id, "")
     d := TILE_DEFS[id]
+    if (pk := PageKey()) {
+        try raw := IniRead(INI_FILE, "home", "psize_" SubStr(pk, 6) "_" id, "")
+        return TILE_SIZES.Has(raw) ? raw : TileSizeDef(id)
+    }
+    try raw := IniRead(INI_FILE, "home", "size_" id, "")
     return TILE_SIZES.Has(raw) ? raw : (d.HasProp("size") ? d.size : (d.wide ? "w" : "s"))
 }
 
 TileSizeSet(id, code) {
+    if (pk := PageKey()) {                             ; pages on: only this page's tile changes size
+        if !PageCustomized()
+            TilesSave(TilesGet())
+        try IniWrite(code, INI_FILE, "home", "psize_" SubStr(pk, 6) "_" id)
+        SetTimer(() => ShowMenu(true), -30)
+        return
+    }
     try IniWrite(code, INI_FILE, "home", "size_" id)
     SetTimer(() => ShowMenu(true), -30)
 }
@@ -4322,7 +4878,10 @@ TileColorFn(id, metric, hex) => (*) => TileCfgSet("color", TileColorKey(id, metr
 ; Friendly name of a metric id ("k:eta" -> "ETA request" from HELP_ROWS, else the raw key).
 TileMetricName(metric) {
     if (SubStr(metric, 1, 4) = "cum:")
-        return "Running " StrLower(TileMetricName(SubStr(metric, 5)))
+    {
+        nm := TileMetricName(SubStr(metric, 5))           ; "Running replies", but POD / ETA / Lumper / Empty keep their capitals
+        return "Running " (RegExMatch(nm, "^([A-Z]{2,}|Lumper|Empty)") ? nm : StrLower(SubStr(nm, 1, 1)) SubStr(nm, 2))
+    }
     if (metric = "x:reach")
         return "Reach rate (%)"
     if (metric = "x:otherrep")
@@ -4336,14 +4895,18 @@ TileMetricName(metric) {
         for p in TILE_CATS
             if (p[1] = key)
                 return p[2]
-        return key
+        return StrUpper(SubStr(key, 1, 1)) SubStr(key, 2)
     }
     if (key = "money")
         return "Detention requests"
     for row in HELP_ROWS
         if (row[1] = "@" key && row.Length >= 2)
             return StrReplace(row[2], "&", "&&")       ; "&&" = a literal & in a menu label
-    return key
+    static NICE := Map("pod", "PODs forwarded", "lumper", "Lumper request", "mt", "Empty"
+                     , "custom", "Your own shortcuts", "gm", "Good morning", "ty", "Thank you", "updt", "Can we get an update here?", "gtg", "Good to go!")
+    if NICE.Has(key)
+        return NICE[key]
+    return StrUpper(SubStr(key, 1, 1)) SubStr(key, 2)  ; never a lowercase label on a chart
 }
 
 ; Unique menu label: friendly name, plus "(key)" for per-key metrics.
@@ -4553,11 +5116,24 @@ TileSub(g, list, x, y, w, txt, col := "") {
     list.Push(g.AddText("x" x " y" y " w" w " h14 +0xC Background" UI_PANEL, txt))
 }
 
+CHART_LAST := ""
+; For the simple pictures (sparkline, month area, week bars, hours map): hands their hover info to TilePic.
+ChartMetaThen(meta, hbm) {
+    global CHART_LAST
+    CHART_LAST := meta
+    return hbm
+}
 ; A picture on a tile; falls back to a short text if GDI+ fails.
 TilePic(g, list, x, y, w, h, fn) {
-    try
-        list.Push(g.AddPicture("x" x " y" y " w" w " h" h, "HBITMAP:" fn()))
-    catch {
+    global CHART_LAST
+    try {
+        CHART_LAST := ""
+        pic := g.AddPicture("x" x " y" y " w" w " h" h, "HBITMAP:" fn())
+        list.Push(pic)
+        if (IsObject(CHART_LAST) && MNU.HasProp("chartHov"))
+            MNU.chartHov[pic.Hwnd] := CHART_LAST           ; hover over it: the numbers behind the picture
+        CHART_LAST := ""
+    } catch {
         g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
         list.Push(g.AddText("x" x " y" y " w" w " h" h " Center +0x200 Background" UI_PANEL, "(chart unavailable)"))
     }
@@ -4586,7 +5162,9 @@ TileCount(g, list, x, y, w, h, c, now, suf, money) {
     TileSub(g, list, x + 10, y + 62, w - 20
         , diff > 0 ? "+" amt " vs yesterday" : diff < 0 ? "−" amt " vs yesterday" : "same as yesterday", diff > 0 ? UI_GOOD : UI_DIM)
     vals := TileSeries(c, 7, suf, now)
-    TilePic(g, list, x + 10, y + 80, w - 20, 22, () => Sparkline(w - 20, 22, vals, UI_PANEL))
+    spw := w - 20, spMeta := {typ: "line", n: 7, ser: [vals], names: [money ? "Amount" : "Count"], mets: [money ? "c:money" : "c:all"], tot: [0]
+        , w: spw, h: 22, xl: "", px0: 3, px1: spw - 3, pitch: (spw - 6) / 6, isCol: false, len: ""}
+    TilePic(g, list, x + 10, y + 80, spw, 22, () => ChartMetaThen(spMeta, Sparkline(spw, 22, vals, UI_PANEL)))
 }
 
 ; Plain tile: value + optional small line.
@@ -4621,7 +5199,9 @@ TileMonth(g, list, x, y, w, h, c) {
     TileLabel(g, list, x, y, w, c)
     vals := TileSeries(c, 30, "", "")
     cw := w - 20
-    TilePic(g, list, x + 10, y + 30, cw, 84, () => AreaChart(cw, 84, vals, UI_PANEL))
+    meta := {typ: "line", n: 30, ser: [vals], names: ["Actions"], mets: ["c:all"], tot: [0]
+        , w: cw, h: 84, xl: "", px0: 6, px1: cw - 6, pitch: (cw - 12) / 29, isCol: false, len: ""}
+    TilePic(g, list, x + 10, y + 30, cw, 84, () => ChartMetaThen(meta, AreaChart(cw, 84, vals, UI_PANEL)))
     g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
     list.Push(g.AddText("x" (x + 10) " y" (y + 116) " w80 h14 +0xC Background" UI_PANEL, FormatTime(DateAdd(A_Now, -29, "Days"), "MMM d")))
     list.Push(g.AddText("x" (x + w - 90) " y" (y + 116) " w80 h14 Right +0xC Background" UI_PANEL, "today"))
@@ -4632,7 +5212,9 @@ TileWeek(g, list, x, y, w, h, c) {
     TileLabel(g, list, x, y, w, c)
     vals := TileSeries(c, 7, "", "")
     cw := w - 20
-    TilePic(g, list, x + 10, y + 30, cw, 78, () => GradBars(cw, 78, vals, 7, UI_PANEL))
+    meta := {typ: "col", n: 7, ser: [vals], names: ["Actions"], mets: ["c:all"], tot: [0]
+        , w: cw, h: 78, xl: "", px0: 0, px1: cw, pitch: (cw + 3) / 7, isCol: true, len: ""}
+    TilePic(g, list, x + 10, y + 30, cw, 78, () => ChartMetaThen(meta, GradBars(cw, 78, vals, 7, UI_PANEL)))
     pitch := (cw + 3) / 7, step := (pitch < 34) ? 2 : 1       ; narrow tile: every other label, so they don't overlap
     for i in [1, 2, 3, 4, 5, 6, 7] {
         if (Mod(7 - i, step) != 0)
@@ -4652,7 +5234,8 @@ TileHours(g, list, x, y, w, h, c) {
         list.Push(g.AddText("x" (x + 10) " y" (y + 30) " w" (w - 20) " h90 Center +0x200 Background" UI_PANEL, "Collecting data…"))
         return
     }
-    TilePic(g, list, mapX, y + 30, mapW, 86, () => HeatMap(mapW, 86, hg.grid, UI_PANEL))
+    meta := {typ: "hours", n: 12, grid: hg.grid, w: mapW, h: 86}
+    TilePic(g, list, mapX, y + 30, mapW, 86, () => ChartMetaThen(meta, HeatMap(mapW, 86, hg.grid, UI_PANEL)))
     g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
     chh := (86 - 8) / 5
     for r, nm in ["Mo", "Tu", "We", "Th", "Fr"]
@@ -4715,9 +5298,164 @@ TileAchv(g, list, x, y, w, h, c) {
 
 ; ---- customize mode ----
 
+; Pages on? ([home] pages, default On). Customize edits the page you're on.
+PagesOn() {
+    static fixed := false
+    if !fixed {                                        ; once: pages become the standard Home again (Dec 2026)
+        fixed := true
+        done := ""
+        try done := IniRead(INI_FILE, "state", "pages_default", "")
+        if (done = "") {
+            try IniWrite("On", INI_FILE, "home", "pages")
+            try IniWrite("1", INI_FILE, "state", "pages_default")
+        }
+        done2 := ""                                    ; once more: the Dec 9 build turned pages off on Customize (a bug)
+        try done2 := IniRead(INI_FILE, "state", "pages_default2", "")
+        if (done2 = "") {
+            try IniWrite("On", INI_FILE, "home", "pages")
+            try IniWrite("1", INI_FILE, "state", "pages_default2")
+        }
+    }
+    v := "On"
+    try v := IniRead(INI_FILE, "home", "pages", "On")
+    return v = "On"
+}
+
+; The current page (1..HOME_PAGES.Length), remembered between opens.
+HomePageIdx() {
+    if !MNU.page {
+        v := 1
+        try v := IniRead(INI_FILE, "home", "page", 1)
+        MNU.page := (IsInteger(v) && v >= 1 && v <= HOME_PAGES.Length) ? Integer(v) : 1
+    }
+    return MNU.page
+}
+
+; The tiles Home shows now: the page's tiles, or your own layout (TilesGet).
+HomeIds() => TilesGet()                                ; (TilesGet knows about pages)
+
+; Pages on: the [home] key that holds this page's own tile list once you customize it ("page_D" ...).
+PageKey() => PagesOn() ? "page_" HOME_PAGES[HomePageIdx()].code : ""
+PageCustomized() {
+    if !(k := PageKey())
+        return false
+    v := ""
+    try v := IniRead(INI_FILE, "home", k, "")
+    return v != ""
+}
+; The page's template tiles (what a page shows until you customize it).
+PageTemplateIds() {
+    arr := []
+    code := HOME_PAGES[HomePageIdx()].code
+    for t in TILE_TEMPLATES
+        if (t.code = code)
+            for tid in StrSplit(t.tiles, ",")
+                if TILE_DEFS.Has(tid)
+                    arr.Push(tid)
+    return arr
+}
+
+; ← → / click: show another page (wraps around).
+HomePage(dir, idx := 0, byKey := false) {
+    ; a held arrow key: one page per press. Keys only: a click on ‹ › isn't a hotkey (with no hotkey
+    ; pressed yet A_PriorHotkey = A_ThisHotkey = "" and A_TimeSincePriorHotkey = -1, which blocked every click)
+    if (byKey && A_PriorHotkey = A_ThisHotkey && A_TimeSincePriorHotkey >= 0 && A_TimeSincePriorHotkey < 650)
+        return
+    n := HOME_PAGES.Length
+    nw := idx ? idx : Mod(HomePageIdx() - 1 + dir + n, n) + 1
+    if (nw = MNU.page)
+        return
+    MNU.page := nw, MNU.pageAt := A_TickCount
+    try IniWrite(MNU.page, INI_FILE, "home", "page")
+    SetTimer(HomeRebuild, -10)                         ; one shared timer: quick presses don't pile up rebuilds
+}
+HomeRebuild() => ShowMenu(true)
+
+; Settings > "Rotate Home pages" (On / Off) and "Rotate every": minutes, 0 = off.
+HomePageMins() {
+    if (CFG["rotate"] != "On")
+        return 0
+    v := RegExReplace(CFG["pagemins"], "\D")
+    return (v != "" && Integer(v) > 0) ? Integer(v) : 10   ; (an old "Off" from before the On / Off row: 10)
+}
+
+; Every 30 s: on Home pages, go to the next page once N minutes have passed. Waits while you're
+; using Home (menu active and mouse / keys used in the last minute), customizing, in a pop-up menu or the tour.
+; If the menu is open behind another window it still turns, without taking the focus.
+HomeAutoTick() {
+    mins := HomePageMins()
+    if (!mins || !IsObject(MNU.gui) || MNU.tab != "home" || MNU.custom || !PagesOn() || IsObject(MNU.picker))
+        return
+    if (TOUR.on || HkOpen() || CFG["workmode"] = "On")
+        return
+    if (MODAL_N > 0 || WinExist("ahk_class #32770 ahk_pid " ProcessExist()))   ; a card or confirm box is up: the new menu would cover it
+        return
+    if (IsObject(RECAP.wgui) || IsObject(RECAP.dgui) || IsObject(HOL.gui) || IsObject(FILL_CARD.gui))
+        return
+    for h in CARD_HWNDS.Clone() {                        ; pick cards (reply H / U, empty / on site, reply picker)
+        if WinExist("ahk_id " h)
+            return
+        CARD_HWNDS.Delete(h)
+    }
+    if !MNU.pageAt
+        MNU.pageAt := A_TickCount
+    active := false
+    try active := WinActive("ahk_id " MNU.gui.Hwnd)
+    if (active && A_TimeIdlePhysical < 60000) {        ; you're using it: start the wait again
+        MNU.pageAt := Max(MNU.pageAt, A_TickCount - mins * 60000 + 60000)
+        return
+    }
+    if (A_TickCount - MNU.pageAt < mins * 60000)
+        return
+    n := HOME_PAGES.Length
+    MNU.page := Mod(HomePageIdx(), n) + 1, MNU.pageAt := A_TickCount
+    try IniWrite(MNU.page, INI_FILE, "home", "page")
+    MNU.quiet := !active                               ; behind another window: rebuild without taking the focus
+    try ShowMenu(true)
+    MNU.quiet := false
+}
+HomePageFn(i) => (*) => HomePage(0, i)
+
+; Pages on / off (Templates menu). A template or My layout turns them off.
+PagesSet(on) {
+    try IniWrite(on ? "On" : "Off", INI_FILE, "home", "pages")
+}
+
+; ← → switch pages while the menu is the active window on Home (not while typing in a box,
+; not during the tour, not while a Haulkey menu is open).
+HomeArrowsOn(*) {
+    try {
+        if !(IsObject(MNU.gui) && WinActive("ahk_id " MNU.gui.Hwnd) && MNU.tab = "home" && !MNU.custom && PagesOn())
+            return false
+        if (TOUR.on || HkOpen())
+            return false
+        fc := "", fh := 0
+        try fh := ControlGetFocus("ahk_id " MNU.gui.Hwnd)
+        try fc := ControlGetClassNN(fh)
+        if !InStr(fc, "Edit")
+            return true
+        vis := false                                   ; the hidden Settings boxes get the focus when the menu opens:
+        try vis := ControlGetVisible(fh) && DllCall("IsWindowVisible", "Ptr", fh)   ; only a box you can see counts as typing
+        return !vis
+    }
+    return false
+}
+
 ; The tile ids to show, from the settings file ([home] tiles); unknown ids are ignored.
 TilesGet() {
     arr := [], seen := Map(), raw := ""
+    if (pk := PageKey()) {                             ; pages on: this page's own list, else its template
+        try raw := IniRead(INI_FILE, "home", pk, "")
+        for tid in StrSplit(raw, ",") {
+            tid := Trim(tid)
+            if (tid != "" && TILE_DEFS.Has(tid) && !seen.Has(tid))
+                arr.Push(tid), seen[tid] := true
+        }
+        if !arr.Length
+            arr := PageTemplateIds()
+        if arr.Length
+            return arr
+    }
     try raw := IniRead(INI_FILE, "home", "tiles", "")
     for tid in StrSplit(raw, ",") {
         tid := Trim(tid)
@@ -4743,17 +5481,17 @@ TilesSave(arr) {
     s := ""
     for tid in arr
         s .= (s = "" ? "" : ",") tid
-    try IniWrite(s, INI_FILE, "home", "tiles")
+    try IniWrite(s, INI_FILE, "home", (pk := PageKey()) ? pk : "tiles")   ; pages on: only this page changes
 }
 
-; ◀ ▶ ✕ in the top-right corner of a tile.
-TileControls(g, list, x, y, w, idx, n) {
+; ◀ ▶ ✕ in the bottom-right corner of a tile (customize mode; the title stays readable).
+TileControls(g, list, x, y, w, idx, n, h := 32) {
     g.SetFont("s9 w400 c" UI_DIM, "Segoe UI Symbol")
     for j, b in [["◀", "move", -1, UI_DIM], ["▶", "move", 1, UI_DIM], ["✕", "del", 0, UI_BAD]] {
         if (b[2] = "del" && n <= 1)                    ; never remove the last tile
             continue
         g.SetFont("s9 w400 c" b[4], "Segoe UI Symbol")
-        ctl := g.AddText("x" (x + w - 74 + (j - 1) * 22) " y" (y + 7) " w22 h18 Center +0x200 +0x100 Background" UI_PANEL, b[1])
+        ctl := g.AddText("x" (x + w - 74 + (j - 1) * 22) " y" (y + h - 25) " w22 h18 Center +0x200 +0x100 Background" UI_PANEL, b[1])   ; bottom corner: the title stays readable
         ctl.OnEvent("Click", TileActFn(b[2], idx, b[3]))
         list.Push(ctl)
     }
@@ -4782,7 +5520,7 @@ TileAct(act, idx, arg) {
 }
 
 HomeCustomToggle() {
-    MNU.custom := !MNU.custom
+    MNU.custom := !MNU.custom                          ; pages on: customize edits the page you're on (the pages stay)
     ClosePicker()
     SetTimer(() => ShowMenu(true), -30)
 }
@@ -4839,23 +5577,33 @@ TilePicker(mode, idx) {
     try GlassPopup(pg)
 }
 
-; "+ Add tile": a themed menu, submenus by size (Small / Wide / Tall / Large / Full width), only tiles not shown yet.
+; "+ Add tile": a short themed menu, one submenu per topic (like the Home pages), only tiles not shown yet.
+; Each row ends with the tile's size ("(wide)"), so you know how much room it takes. Groups: TILE_GROUPS (up top).
 TileAddMenu() {
     if !IsObject(MNU.gui)
         return
     ClosePicker()
-    shown := Map()
+    shown := Map(), seen := Map()
     for tid in TilesGet()
         shown[tid] := true
+    Row(tid) => {t: TILE_DEFS[tid].name "   (" StrLower(TILE_SIZES[TileSizeGet(tid)].name) ")", fn: TileChooseFn("add", 0, tid)}
     items := []
-    for code in ["s", "w", "t", "l", "x"] {
+    for grp in TILE_GROUPS {
         sub := []
-        for tid in TILE_ORDER
-            if (!shown.Has(tid) && TileSizeGet(tid) = code)
-                sub.Push({t: TILE_DEFS[tid].name, fn: TileChooseFn("add", 0, tid)})
+        for tid in StrSplit(grp.ids, ",") {
+            seen[tid] := true
+            if (TILE_DEFS.Has(tid) && !shown.Has(tid))
+                sub.Push(Row(tid))
+        }
         if sub.Length
-            items.Push({t: TILE_SIZES[code].name, sub: sub})
+            items.Push({t: grp.name "   (" sub.Length ")", sub: sub})
     }
+    other := []                                        ; anything not in a group (a new tile) still shows up
+    for tid in TILE_ORDER
+        if (!seen.Has(tid) && !shown.Has(tid))
+            other.Push(Row(tid))
+    if other.Length
+        items.Push({t: "Other   (" other.Length ")", sub: other})
     if !items.Length
         items.Push({t: "Every tile is already on the dashboard", dis: true})
     HkMenu(items)
@@ -4889,6 +5637,7 @@ MenuShortcutsTab(g, colR, top, W) {
     g.SetFont("s9 w600 c" UI_TEXT, "Segoe UI")      ; "add your own" sits at the very top, above all groups
     add := g.AddText("x" colR " y" P.y " w" (R - colR) " h24 Center +0x200 Background" UI_PANEL, CUSTOM.Count ? "Add / remove your own shortcuts…" : "+  Add your own shortcut…")
     add.OnEvent("Click", (*) => CustomEditor())
+    RoundCtl(add)
     list.Push(add)
     P.y += 32
     for row in HELP_ROWS {
@@ -4902,6 +5651,7 @@ MenuShortcutsTab(g, colR, top, W) {
         g.SetFont("s8 w700 c" UI_ACCENT, "Segoe UI")
         chip := g.AddText("x" colR " y" P.y " w" keyW " h20 Center +0x200 Background" UI_PANEL, KeyText(BINDS.Has(id) ? BINDS[id] : BINDS_DEF[id][1]))
         chip.OnEvent("Click", RebindFn(id))              ; click to change the keys
+        RoundCtl(chip, 6)
         list.Push(chip)
         g.SetFont("s9 w400 c" UI_TEXT, "Segoe UI")
         editable := TEXTS_DEF.Has(id) || TEXT_GROUPS.Has(id)
@@ -4918,7 +5668,7 @@ MenuShortcutsTab(g, colR, top, W) {
     ; typing shortcuts (built-in + yours) in two columns
     Head("SPEED TYPING   ·   type the word, then Space")
     words := [["gm", "Good morning / afternoon"], ["ty", "Thank you"], ["updt", "Can we get an update here?"]
-            , ["gtg", "Good to go!"], ["mt", "empty"]]
+            , ["gtg", "Good to go!"], ["mt", "Empty"]]
     for trig, txt in CUSTOM
         words.Push([CustomLabel(trig), StrReplace(txt, "`n", " ")])
     colW2 := (R - colR - 10) // 2
@@ -4927,7 +5677,8 @@ MenuShortcutsTab(g, colR, top, W) {
         if (i > 1 && Mod(i - 1, 2) = 0)
             P.y += rowH
         g.SetFont("s8 w700 c" UI_ACCENT, "Segoe UI")
-        list.Push(g.AddText("x" cx " y" P.y " w" (StrLen(wd[1]) > 6 ? 96 : 52) " h20 Center +0x200 Background" UI_PANEL, wd[1]))
+        wc := g.AddText("x" cx " y" P.y " w" (StrLen(wd[1]) > 6 ? 96 : 52) " h20 Center +0x200 Background" UI_PANEL, wd[1])
+        RoundCtl(wc, 6), list.Push(wc)
         g.SetFont("s9 w400 c" UI_TEXT, "Segoe UI")
         off := StrLen(wd[1]) > 6 ? 104 : 60
         list.Push(g.AddText("x" (cx + off) " y" (P.y + 2) " w" (colW2 - off) " h18 +0xC", wd[2]))
@@ -5029,6 +5780,8 @@ MenuSettingsTab(g, colR, top, W) {
                             , ["typedwhere", "Typed words work in", ["Front", "All apps"], ""]
                             , ["autostart", "Start with Windows", ["On", "Off"], ""]
                             , ["startup", "Show menu on startup", ["On", "Off"], ""]
+                            , ["rotate", "Rotate Home pages", ["On", "Off"], ""]
+                            , ["pagemins", "Rotate every", ["5 min", "10 min", "15 min", "30 min", "60 min"], ""]
                             , ["retrymins", "Unreachable: try again in", ["15", "30", "45", "60"], " min"]]]
              , ["LOOK", THEME_GLASS ? lookGlass
                     : [["mode", "Mode", ["Dark", "Light"], ""]
@@ -5054,6 +5807,7 @@ MenuSettingsTab(g, colR, top, W) {
                 g.SetFont("s9 w600", "Segoe UI")
                 ctl := g.AddText("x" (x0 + Mod(i - 1, perRow) * pw) " y" (y + ((i - 1) // perRow) * 32) " w" (pw - 4) " h28 Center +0x200", opt row[4])
                 ctl.OnEvent("Click", MenuChooseFn(row[1], opt))
+                RoundCtl(ctl)
                 btns.Push({ctl: ctl, value: opt})
                 MNU.hov[ctl.Hwnd] := {ctl: ctl, kind: "seg", key: row[1], value: opt}
                 MNU.tabSet.Push(ctl)
@@ -5079,6 +5833,7 @@ MenuSettingsTab(g, colR, top, W) {
     for i, btn in [["Edit snooze menu…", (*) => SnoozeEditor()], ["Export settings…", (*) => ExportSettings()], ["Import settings…", (*) => ImportSettings()]] {
         ed := g.AddText("x" (colR + (i - 1) * (bw3 + 8)) " y" y " w" bw3 " h32 Center +0x200 Background" UI_PANEL, btn[1])
         ed.OnEvent("Click", btn[2])
+        RoundCtl(ed)
         MNU.tabSet.Push(ed)
     }
     g.SetFont("s9 w400 c" UI_DIM, "Segoe UI")
@@ -5098,6 +5853,8 @@ MenuTabFn(name) => (*) => MenuShowTab(name)
 MenuShowTab(name) {
     ClosePicker()
     MNU.tab := name
+    if (name = "recap" && IsObject(MNU.cg))
+        RecapTabBuild()
     try {                                                ; panel height follows the tab
         ch := MNU.tabH[name]
         MNU.cg.Move(, , , ch)
@@ -5105,6 +5862,13 @@ MenuShowTab(name) {
     }
     for ctl in MNU.tabHome
         try ctl.Visible := (name = "home")
+    rv := MNU.HasProp("recapView") ? MNU.recapView : "day"
+    for ctl in MNU.tabRecap
+        try ctl.Visible := (name = "recap")
+    for ctl in MNU.recapDay
+        try ctl.Visible := (name = "recap" && rv = "day")
+    for ctl in MNU.recapWeek
+        try ctl.Visible := (name = "recap" && rv = "week")
     for ctl in MNU.tabShort
         try ctl.Visible := (name = "short")
     for ctl in MNU.tabTyping
@@ -5118,6 +5882,7 @@ MenuShowTab(name) {
             ColSet(ctl, key = name ? UI_ACCENT : UI_PANEL, key = name ? "FFFFFF" : UI_DIM)
         else
             ColSet(ctl, UI_PANEL, key = name ? UI_TEXT : UI_DIM)
+    RndSync()                                          ; rounded buttons' pictures follow their tab
     TabLineTo(name)
 }
 
@@ -5230,7 +5995,10 @@ MenuIntroBody() {
     }
     x := Round(MNU.x)
     bob := moving ? Round(Sin(now / 80)) : ((Mod(now // 120, 3) = 0) ? -1 : 0)
-    try {
+    if CvOn() {                                                   ; drawn on the road canvas: smooth, no blinking
+        CV.intro := {name: TruckSpriteName(now, false), x: x, y: MNU.ground - th + bob, w: tw, h: th}
+        CvPaint()
+    } else try {
         PicSwap(MNU.truck, TruckSpriteName(now, MNU.party), tw, th)
         MNU.truck.Move(x, MNU.ground - th + bob, tw, th)
     }
@@ -5262,17 +6030,25 @@ MenuIntroBody() {
     }
 }
 
-; Secret: every click on the warehouse knocks (with progress dots); 5 clicks
-; brings out the forklift driver, 10 starts the after-hours party.
+; Secret: every click on the warehouse knocks (with progress dots); 3 fast clicks send the
+; forklift into savage mode, and emptying the whole yard in savage mode starts the after-hours party.
 MenuHouseClick(*) {
     if (CFG["workmode"] = "On")
         return
     now := A_TickCount
-    if (MNU.clicks.Length && now - MNU.clicks[MNU.clicks.Length] > 3000)
+    lastClick := MNU.clicks.Length ? MNU.clicks[MNU.clicks.Length] : 0
+    if (MNU.clicks.Length && now - lastClick > 3000)
         MNU.clicks := []
     MNU.clicks.Push(now)
     n := MNU.clicks.Length
     if MNU.party {                                          ; at the party: 3 knocks end it
+        if MNU.partyAt {                                    ; still clicking from savage mode: knocks count after 3 s + a 1.5 s pause
+            if (now - MNU.partyAt < 3000 || now - Max(lastClick, MNU.partyAt) < 1500) {
+                MNU.clicks := [now]                         ; keep the time, so the pause is measured
+                return
+            }
+            MNU.partyAt := 0, MNU.clicks := [now], n := 1
+        }
         try {
             MNU.knock.Value := "end the party?   " (n >= 1 ? "●" : "○") (n >= 2 ? "●" : "○") (n >= 3 ? "●" : "○")
             MNU.knock.Visible := true
@@ -5282,82 +6058,20 @@ MenuHouseClick(*) {
             PartyEnd()
         return
     }
-    try {                                                   ; knock: jiggle + dots
+    try {                                                   ; knock: jiggle (+ dots until savage mode starts)
         MNU.house.Move(, MNU.ground - 30 + 2)
         SetTimer(() => (IsObject(MNU.gui) ? MNU.house.Move(, MNU.ground - 30) : 0), -90)
-        dots := ""
-        Loop 10
-            dots .= (A_Index <= n) ? "●" : "○"
-        MNU.knock.Value := "knock!   " dots
-        ; savage mode (3+ fast knocks) talks in the same spot: then the knock text stays away
-        MNU.knock.Visible := !(n >= 3 && YardBusy()) && A_TickCount >= MNU.yard.savageUntil
+        savageOn := A_TickCount < MNU.yard.savageUntil
+        MNU.knock.Value := "knock!   " (n >= 1 ? "●" : "○") (n >= 2 ? "●" : "○") (n >= 3 ? "●" : "○")
+        MNU.knock.Visible := !savageOn && !(n >= 3 && YardBusy())   ; savage mode talks in this spot
         SetTimer(() => (IsObject(MNU.gui) ? (MNU.knock.Visible := false) : 0), -1200)
     }
-    if (n >= 3 && !MNU.party)                        ; clicking fast: the forklift goes savage
+    if (n >= 3 && !(MNU.partyAt && now - MNU.partyAt < 3000))   ; clicking fast: the forklift goes savage (each click keeps it going)
         YardSavage()
-    if (n = 5 && !MNU.party && YardBusy()) {          ; forklift is busy in the yard: he just answers
-        Stat("forklift")
-        try {
-            MNU.forkSay.Value := "You called?"
-            MNU.knock.Visible := false
-            MNU.forkSay.Move(28, , 90)
-            MNU.forkSay.Visible := true
-            SetTimer(() => (IsObject(MNU.gui) && A_TickCount >= MNU.yard.savageUntil ? (MNU.forkSay.Visible := false) : 0), -1500)
-        }
-    } else if (n = 5 && !MNU.party) {
-        MNU.forkAt := now, MNU.forkHonked := false
-        SetTimer(ForkTick, 30)
-        Stat("forklift")
-    } else if (n >= 10) {
-        MNU.clicks := []
-        try MNU.fork.Visible := false
-        try MNU.forkSay.Visible := false
-        SetTimer(ForkTick, 0)
-        Stat("afterhours")
-        MNU.secret := true
-        MenuPartyOn(true)
-    }
-}
-
-; The forklift driver drives out of the warehouse with his energy drinks,
-; says hi, honks, and backs in again.
-ForkTick() {
-    try {
-        if !IsObject(MNU.gui) {
-            SetTimer(ForkTick, 0)
-            return
-        }
-        t := A_TickCount - MNU.forkAt
-        base := 28 + 46
-        if (t < 900) {
-            x := base + 150 * (t / 900)
-            PicSwap(MNU.fork, "forklift2_r", 36, 24)
-            MNU.knock.Visible := false
-        } else if (t < 2000) {
-            x := base + 150
-            MNU.forkSay.Move(Round(x) + 42)
-            MNU.forkSay.Visible := true
-            if !MNU.forkHonked {
-                MNU.forkHonked := true
-                PlayHorn()
-            }
-        } else if (t < 2900) {
-            MNU.forkSay.Visible := false
-            x := base + 150 * (1 - (t - 2000) / 900)
-            PicSwap(MNU.fork, "forklift2_l", 36, 24)
-        } else {
-            MNU.fork.Visible := false
-            SetTimer(ForkTick, 0)
-            return
-        }
-        MNU.fork.Move(Round(x), MNU.ground + 1 + ((Mod(t // 90, 2) && (t < 900 || t >= 2000)) ? 1 : 0))
-        MNU.fork.Visible := true
-    } catch
-        SetTimer(ForkTick, 0)
 }
 
 ; =====================================================================
-;  TRUCK YARD (menu): a new truck pulls in every 12 seconds and waits.
+;  TRUCK YARD (menu): a new truck pulls in every 6 seconds and waits (not during savage mode).
 ;  The forklift unloads them slowly by itself (2-3 pallets per truck); click
 ;  the warehouse quickly 3+ times and it goes savage for a while, and each truck
 ;  backs out when it's empty. Nothing is skipped, it's just quick.
@@ -5365,7 +6079,7 @@ ForkTick() {
 YARD_EVERY := 6000        ; ms between arrivals (faster than he unloads: the line builds up)
 YARD_MAX   := 12          ; most trucks in the line (fewer if the road is short)
 YARD_START := 4           ; trucks already waiting when the menu opens
-YARD_LANE  := 26          ; px below the road: the lane trucks leave on
+YARD_LANE  := 28          ; px below the road: the lane trucks leave on (clear of the parked line, bob included)
 YARD_GAP   := 56          ; px between parked trucks
 
 YardArrive() {
@@ -5375,6 +6089,8 @@ YardArrive() {
         for tr in y.trucks
             waiting += (tr.state != "leave")
         if !IsObject(MNU.gui) || MNU.party || waiting >= y.max || !y.HasProp("adopted") || !y.adopted
+            return
+        if (A_TickCount < y.savageUntil)              ; savage mode: nobody new pulls in, so he can clear the yard
             return
         for k, ctl in y.pool {                        ; first free truck
             free := true
@@ -5397,6 +6113,11 @@ YardArrive() {
 YardAdoptIntro() {
     try {
         y := MNU.yard
+        if (y.HasProp("adopted") && y.adopted) {         ; a rebuild that kept the yard: the intro truck is already in it
+            MNU.truck.Visible := false, CV.intro := ""
+            CvPaint()
+            return
+        }
         for k, ctl in y.pool {
             free := true
             for tr in y.trucks
@@ -5405,7 +6126,7 @@ YardAdoptIntro() {
             if free {
                 y.trucks.InsertAt(1, {ctl: ctl, sprite: TruckSpriteName(A_TickCount, false), cargo: "", pallets: Random(2, 3), x: MNU.parkX + 0.0
                                     , target: MNU.parkX, state: "wait"})
-                MNU.truck.Visible := false
+                MNU.truck.Visible := false, CV.intro := ""   ; (the yard tick paints it as a yard truck now)
                 YardTargets()
                 SetTimer(YardTick, 40)
                 y.adopted := true, y.quick := YARD_START       ; now the line starts to fill up
@@ -5416,21 +6137,57 @@ YardAdoptIntro() {
     }
 }
 
+; A menu rebuild (page turn, setting change) makes new picture controls: move the old yard onto them,
+; so the trucks keep their spots and the forklift its trip instead of the whole scene starting over.
+YardRestore(old) {
+    try YardRestoreBody(old)
+    catch                                                ; never break a rebuild: an empty yard just fills up again
+        MNU.yard.trucks := [], MNU.yard.unl := "", MNU.yard.adopted := false
+}
+YardRestoreBody(old) {
+    y := MNU.yard, byOld := Map()
+    for tr in old.trucks {
+        if (A_Index > y.pool.Length)
+            break
+        n := {}
+        for k, v in tr.OwnProps()
+            if (k != "ctl" && k != "px" && k != "py")     ; px / py unset: the first tick places it
+                n.%k% := v
+        n.ctl := y.pool[A_Index]
+        y.trucks.Push(n)
+        byOld[ObjPtr(tr)] := n
+    }
+    for k in ["adopted", "quick", "savageUntil", "savageDone"]
+        if old.HasProp(k)
+            y.%k% := old.%k%
+    if IsObject(old.unl) {
+        u := {}
+        for k, v in old.unl.OwnProps()
+            u.%k% := v
+        u.front := (u.HasProp("front") && IsObject(u.front) && byOld.Has(ObjPtr(u.front))) ? byOld[ObjPtr(u.front)] : ""
+        y.unl := u
+    }
+    y.restored := true
+}
+
 ; Open-deck trucks carry one big thing instead of pallets; the forklift takes it in.
 YARD_CARGO := Map("yard_5", "duck", "yard_6", "donut", "yard_7", "cow", "yard_8", "pineapple", "yard_9", "cow", "yard_12", "cow")
 
+YARD_KINDS := 20           ; yard_1 .. yard_20 (yard_21, the holiday lights, joins in December)
 YardTruck(ctl, x, state) {
-    spr := "yard_" Random(1, 12)
+    spr := "yard_" Random(1, YARD_KINDS + (A_MM = 12))
     cargo := YARD_CARGO.Has(spr) ? YARD_CARGO[spr] : ""
     return {ctl: ctl, sprite: spr, cargo: cargo, pallets: cargo != "" ? 1 : Random(2, 3), x: x + 0.0, target: x, state: state}
 }
 
-; Line up: first truck at the dock, the rest behind it (leaving trucks don't count).
+; Line up: first truck at the dock, the rest behind it (gone trucks don't count; one still dropping keeps its spot).
 YardTargets() {
     k := 0
     for tr in MNU.yard.trucks
         if (tr.state != "leave")
             tr.target := MNU.parkX + YARD_GAP * k, k++
+        else if (tr.HasProp("lane") && tr.lane < YARD_LANE)
+            k++                                       ; still dropping to the exit lane: its spot stays taken
 }
 
 ; Right-facing picture for a truck that drives away.
@@ -5442,14 +6199,229 @@ YardSavage() {
         y := MNU.yard
         if !y.trucks.Length
             return
-        if (A_TickCount >= y.savageUntil)
+        if (A_TickCount >= y.savageUntil) {
+            y.savageDone := 0                         ; trucks emptied in this savage run
             PlayHorn()
+            Stat("forklift")                          ; "Forklift Certified": first time in savage mode
+        }
         y.savageUntil := A_TickCount + 8000
         MNU.forkSay.Value := "SAVAGE MODE 🔥"
         MNU.knock.Visible := false
         MNU.forkSay.Move(28, , 120)
         SetTimer(YardTick, 40)
     }
+}
+
+; Moves a scene sprite and repaints where it was and where it is, with the sprites around it,
+; so a see-through corner never keeps a piece of another truck (or of itself) stuck on it.
+SpriteMove(ctl, x, y) {
+    SpriteRepaint(ctl)
+    ctl.Move(x, y)
+    SpriteRepaint(ctl)
+}
+SpriteRepaint(ctl) {
+    try {
+        par := DllCall("GetParent", "Ptr", ctl.Hwnd, "Ptr")
+        rc := Buffer(16, 0)
+        DllCall("GetWindowRect", "Ptr", ctl.Hwnd, "Ptr", rc)
+        DllCall("MapWindowPoints", "Ptr", 0, "Ptr", par, "Ptr", rc, "UInt", 2)
+        DllCall("RedrawWindow", "Ptr", par, "Ptr", rc, "Ptr", 0, "UInt", 0x85)   ; INVALIDATE | ERASE | ALLCHILDREN
+    }
+}
+
+; =====================================================================
+;  ROAD SCENE CANVAS
+;  The road, the yard trucks, the intro truck and the forklift are drawn
+;  into one picture off-screen and copied to the screen in a single step,
+;  so nothing blinks while they drive (and it runs at ~30 fps).
+;  The warehouse stays its own button on top; the party uses the old way.
+; =====================================================================
+CV := {on: false, hwnd: 0, hbm: 0, bmp: 0, gfx: 0, bits: 0, bi: "", w: 0, h: 0, k: 1, y0: 0
+     , roadX: 0, roadW: 0, roadY: 0, intro: "", fork: "", dirty: false, retired: []}
+SPR_BMP := Map()                                     ; "file|w|h" -> GDI+ picture at screen size, background see-through
+
+CvOn() => CV.on && IsObject(MNU.gui) && !MNU.party
+
+; Builds the canvas under the scene (call while the menu window is still hidden).
+CvBuild(g, W, ground, colL) {
+    CvRetire()
+    CV.on := false, CV.intro := "", CV.fork := ""
+    try {
+        GdipInit()
+        k := A_ScreenDPI / 96
+        CV.k := k, CV.y0 := ground - 26
+        CV.roadX := colL, CV.roadW := W - 2 * colL, CV.roadY := ground
+        w := Max(8, Round(W * k)), h := Max(8, Round(56 * k))
+        stride := (w * 3 + 3) & ~3                   ; 24-bit rows (no alpha: the picture control never copies it)
+        bi := Buffer(40, 0)
+        NumPut("UInt", 40, "Int", w, "Int", -h, "UShort", 1, "UShort", 24, bi)
+        bits := 0
+        hbm := DllCall("CreateDIBSection", "Ptr", 0, "Ptr", bi, "UInt", 0, "Ptr*", &bits, "Ptr", 0, "UInt", 0, "Ptr")
+        if !hbm || !bits
+            throw Error("no canvas")
+        bmp := 0, gfx := 0
+        DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", w, "Int", h, "Int", stride, "Int", 0x21808, "Ptr", bits, "Ptr*", &bmp)
+        if !bmp {
+            DllCall("DeleteObject", "Ptr", hbm)
+            throw Error("no canvas")
+        }
+        DllCall("gdiplus\GdipGetImageGraphicsContext", "Ptr", bmp, "Ptr*", &gfx)
+        if !gfx {
+            DllCall("gdiplus\GdipDisposeImage", "Ptr", bmp), DllCall("DeleteObject", "Ptr", hbm)
+            throw Error("no canvas")
+        }
+        DllCall("gdiplus\GdipSetInterpolationMode", "Ptr", gfx, "Int", 5)     ; 1:1 copies: nearest = fastest, crisp
+        DllCall("gdiplus\GdipSetPixelOffsetMode", "Ptr", gfx, "Int", 4)
+        DllCall("gdiplus\GdipSetCompositingQuality", "Ptr", gfx, "Int", 1)
+        ; a plain picture control (no click notify: clicks fall through to the window, so dragging still works)
+        ; WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | SS_BITMAP
+        hwnd := DllCall("CreateWindowExW", "UInt", 0, "WStr", "Static", "Ptr", 0, "UInt", 0x40000000 | 0x10000000 | 0x04000000 | 0x0E
+            , "Int", 0, "Int", Round(CV.y0 * k), "Int", w, "Int", h, "Ptr", g.Hwnd, "Ptr", 0, "Ptr", 0, "Ptr", 0, "Ptr")
+        if !hwnd {
+            DllCall("gdiplus\GdipDeleteGraphics", "Ptr", gfx), DllCall("gdiplus\GdipDisposeImage", "Ptr", bmp), DllCall("DeleteObject", "Ptr", hbm)
+            throw Error("no canvas")
+        }
+        DllCall("SetWindowPos", "Ptr", hwnd, "Ptr", 1, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x13)   ; bottom: the warehouse and the fire stay on top
+        CV.hwnd := hwnd, CV.hbm := hbm, CV.bmp := bmp, CV.gfx := gfx, CV.bits := bits, CV.bi := bi, CV.w := w, CV.h := h
+        CV.on := true
+        CvPaint(false)
+        DllCall("SendMessageW", "Ptr", hwnd, "UInt", 0x172, "Ptr", 0, "Ptr", hbm, "Ptr")   ; STM_SETIMAGE: Windows repaints it from our picture when needed
+        for c in [MNU.road, MNU.truck]                ; drawn on the canvas now
+            c.Visible := false
+    } catch {
+        CV.on := false
+        if CV.hwnd
+            try DllCall("ShowWindow", "Ptr", CV.hwnd, "Int", 0)
+        try MNU.road.Visible := true
+    }
+}
+
+; The party (or a problem): back to the separate pictures.
+CvOff() {
+    if !CV.on
+        return
+    CV.on := false
+    try DllCall("ShowWindow", "Ptr", CV.hwnd, "Int", 0)
+    try MNU.road.Visible := true
+}
+
+; Old canvas buffers are freed one build later (the old window may still show them for a moment).
+CvRetire() {
+    keep := []
+    for o in CV.retired {
+        if (o.hwnd && DllCall("IsWindow", "Ptr", o.hwnd)) {
+            keep.Push(o)                              ; its window is still up
+            continue
+        }
+        try DllCall("gdiplus\GdipDeleteGraphics", "Ptr", o.gfx)
+        try DllCall("gdiplus\GdipDisposeImage", "Ptr", o.bmp)
+        try DllCall("DeleteObject", "Ptr", o.hbm)
+    }
+    CV.retired := keep
+    if CV.hbm
+        CV.retired.Push({hwnd: CV.hwnd, gfx: CV.gfx, bmp: CV.bmp, hbm: CV.hbm})
+    CV.hwnd := 0, CV.hbm := 0, CV.bmp := 0, CV.gfx := 0, CV.bits := 0
+    if (SPR_BMP.Count > 400) {                        ; many theme changes: start the cache over
+        for key, b in SPR_BMP
+            if b
+                try DllCall("gdiplus\GdipDisposeImage", "Ptr", b)
+        SPR_BMP.Clear()
+    }
+}
+
+; A sprite at screen size with its background colour made see-through (cached).
+CvSprite(name, wLog, hLog) {
+    path := Spr(name), k := CV.k
+    w := Max(1, Round(wLog * k)), h := Max(1, Round(hLog * k))
+    key := path "|" w "|" h
+    if SPR_BMP.Has(key)
+        return SPR_BMP[key]
+    src := 0, dst := 0, gr := 0, ia := 0, sw := 0, sh := 0
+    try {
+        DllCall("gdiplus\GdipCreateBitmapFromFile", "WStr", path, "Ptr*", &src)
+        if !src
+            return SPR_BMP[key] := 0
+        DllCall("gdiplus\GdipGetImageWidth", "Ptr", src, "UInt*", &sw)
+        DllCall("gdiplus\GdipGetImageHeight", "Ptr", src, "UInt*", &sh)
+        DllCall("gdiplus\GdipCreateBitmapFromScan0", "Int", w, "Int", h, "Int", 0, "Int", 0xE200B, "Ptr", 0, "Ptr*", &dst)
+        DllCall("gdiplus\GdipGetImageGraphicsContext", "Ptr", dst, "Ptr*", &gr)
+        DllCall("gdiplus\GdipSetInterpolationMode", "Ptr", gr, "Int", 5)      ; nearest: crisp pixel art
+        DllCall("gdiplus\GdipSetPixelOffsetMode", "Ptr", gr, "Int", 4)
+        bg := InStr(path, "__glass.png") ? 0x17191F : InStr(path, "__light.png") ? 0xF5F5F7 : RegExMatch(path, "_n\.png$") ? 0x0C1026 : 0x1F1F24
+        lo := 0xFF000000, hi := 0xFF000000
+        for s in [16, 8, 0]
+            ch := (bg >> s) & 0xFF, lo |= Max(0, ch - 1) << s, hi |= Min(255, ch + 1) << s
+        DllCall("gdiplus\GdipCreateImageAttributes", "Ptr*", &ia)
+        DllCall("gdiplus\GdipSetImageAttributesColorKeys", "Ptr", ia, "Int", 0, "Int", 1, "UInt", lo, "UInt", hi)
+        DllCall("gdiplus\GdipDrawImageRectRectI", "Ptr", gr, "Ptr", src, "Int", 0, "Int", 0, "Int", w, "Int", h
+            , "Int", 0, "Int", 0, "Int", sw, "Int", sh, "Int", 2, "Ptr", ia, "Ptr", 0, "Ptr", 0)
+    }
+    if ia
+        DllCall("gdiplus\GdipDisposeImageAttributes", "Ptr", ia)
+    if gr
+        DllCall("gdiplus\GdipDeleteGraphics", "Ptr", gr)
+    if src
+        DllCall("gdiplus\GdipDisposeImage", "Ptr", src)
+    return SPR_BMP[key] := dst
+}
+
+CvDraw(name, xLog, yLog, wLog, hLog) {
+    if !(b := CvSprite(name, wLog, hLog))
+        return
+    k := CV.k
+    DllCall("gdiplus\GdipDrawImageRectI", "Ptr", CV.gfx, "Ptr", b, "Int", Round(xLog * k), "Int", Round((yLog - CV.y0) * k)
+        , "Int", Max(1, Round(wLog * k)), "Int", Max(1, Round(hLog * k)))
+}
+
+; Draws the whole scene off-screen, then (show) copies it to the screen in one go.
+CvPaint(show := true) {
+    if !CV.on || !CV.gfx
+        return
+    try {
+        k := CV.k, br := 0
+        DllCall("gdiplus\GdipGraphicsClear", "Ptr", CV.gfx, "UInt", 0xFF000000 | Integer("0x" UI_BG))
+        DllCall("gdiplus\GdipCreateSolidFill", "UInt", 0xFF000000 | Integer("0x" UI_PANEL), "Ptr*", &br)
+        DllCall("gdiplus\GdipFillRectangleI", "Ptr", CV.gfx, "Ptr", br, "Int", Round(CV.roadX * k), "Int", Round((CV.roadY - CV.y0) * k)
+            , "Int", Round(CV.roadW * k), "Int", Max(1, Round(2 * k)))
+        DllCall("gdiplus\GdipDeleteBrush", "Ptr", br)
+        for tr in MNU.yard.trucks                     ; the yard (the leaving ones too)
+            if (tr.HasProp("px") && tr.HasProp("show"))
+                CvDraw(tr.show, tr.px, tr.py, 48, 24)
+        if IsObject(CV.fork)
+            CvDraw(CV.fork.name, CV.fork.x, CV.fork.y, 36, 24)
+        if IsObject(CV.intro)
+            CvDraw(CV.intro.name, CV.intro.x, CV.intro.y, CV.intro.w, CV.intro.h)
+        if show && DllCall("IsWindowVisible", "Ptr", CV.hwnd) {
+            hdc := DllCall("GetDCEx", "Ptr", CV.hwnd, "Ptr", 0, "UInt", 0x12, "Ptr")   ; DCX_CACHE | DCX_CLIPSIBLINGS: never over the warehouse or the fire
+            if hdc {
+                DllCall("SetDIBitsToDevice", "Ptr", hdc, "Int", 0, "Int", 0, "UInt", CV.w, "UInt", CV.h, "Int", 0, "Int", 0
+                    , "UInt", 0, "UInt", CV.h, "Ptr", CV.bits, "Ptr", CV.bi, "UInt", 0)
+                DllCall("ReleaseDC", "Ptr", CV.hwnd, "Ptr", hdc)
+            }
+        }
+    } catch {
+        CvOff()                                       ; never break the menu: the old pictures take over
+        try for tr in MNU.yard.trucks
+            tr.DeleteProp("px")                       ; the next tick places them as pictures
+        try MNU.truck.Visible := !MNU.yard.HasProp("adopted") || !MNU.yard.adopted
+    }
+}
+
+; The forklift: name = "" hides it.
+YardFork(name := "", x := 0, y := 0) {
+    if CvOn() {
+        nf := (name = "") ? "" : {name: name, x: x, y: y}
+        if (IsObject(nf) != IsObject(CV.fork) || IsObject(nf) && (nf.name != CV.fork.name || nf.x != CV.fork.x || nf.y != CV.fork.y))
+            CV.fork := nf, CV.dirty := true
+        return
+    }
+    if (name = "") {
+        MNU.fork.Visible := false
+        return
+    }
+    PicSwap(MNU.fork, name, 36, 24)
+    MNU.fork.Move(x, y)
+    MNU.fork.Visible := true
 }
 
 YardBusy() {
@@ -5469,7 +6441,9 @@ YardTickBody() {
         SetTimer(YardTick, 0)
         return
     }
-    y := MNU.yard, now := A_TickCount, busy := false
+    y := MNU.yard, now := A_TickCount, busy := false, cvOn := CvOn()
+    dtk := (y.HasProp("lastT") && now - y.lastT < 400) ? Max(0.25, Min(3, (now - y.lastT) / 40)) : 1   ; (first tick after a pause: one normal step)   ; speeds are per 40 ms: same speed at any frame rate
+    y.lastT := now
     ; trucks: roll up to their spot (never through the one in front), or pull
     ; out onto the lower lane and drive away to the right when empty
     i := 1, prevX := -9999
@@ -5477,19 +6451,25 @@ YardTickBody() {
         tr := y.trucks[i]
         if (tr.state = "leave") {
             busy := true
-            if (tr.lane < YARD_LANE)                     ; pulling out: drop down to the exit lane
-                tr.lane := Min(YARD_LANE, tr.lane + 3), tr.x += 1
-            else
-                tr.x += 5
+            if (tr.lane < YARD_LANE) {                   ; pulling out: drop straight down to the exit lane
+                tr.lane := Min(YARD_LANE, tr.lane + 4 * dtk)   ; (no sideways move: it never touches the truck behind)
+                if (tr.lane >= YARD_LANE)
+                    YardTargets()                        ; out of the way: now the line moves up
+            } else
+                tr.x += 5 * dtk
             if (tr.x > MNU.W) {
+                if !cvOn
+                    SpriteRepaint(tr.ctl)                ; nothing of it stays behind on the road
                 tr.ctl.Visible := false
+                CV.dirty := true
                 y.trucks.RemoveAt(i)
                 continue
             }
         } else {
             d := tr.target - tr.x
             if (Abs(d) > 0.5) {
-                tr.x += (d > 0 || Abs(d) < 0.8) ? d : Max(-6, Min(-0.8, d * 0.08))   ; ease in from the right
+                step := (d > 0 || Abs(d) < 0.8) ? d : Max(-6 * dtk, Min(-0.8 * dtk, d * 0.08 * dtk))   ; ease in from the right
+                tr.x += (Abs(step) > Abs(d)) ? d : step
                 tr.x := Max(tr.x, prevX + YARD_GAP)       ; keep its distance from the truck in front
                 tr.state := "arrive"
                 busy := true
@@ -5500,14 +6480,20 @@ YardTickBody() {
             prevX := tr.x
         }
         moving := (tr.state != "wait")
-        PicSwap(tr.ctl, tr.state = "leave" ? YardOutSprite(tr.sprite) : tr.sprite, 48, 24)
-        nx := Round(tr.x), ny := MNU.ground - 24 + (tr.HasProp("lane") ? tr.lane : 0) + (moving ? Round(Sin(now / 80 + i)) : 0)
-        if !(tr.HasProp("px") && tr.px = nx && tr.py = ny) {     ; only redraw when it actually moved
-            tr.ctl.Move(nx, ny)
-            tr.px := nx, tr.py := ny
+        name := tr.state = "leave" ? YardOutSprite(tr.sprite) : tr.sprite
+        nx := Round(tr.x), ny := MNU.ground - 24 + Round(tr.HasProp("lane") ? tr.lane : 0) + (moving ? Round(Sin(now / 80 + i)) : 0)
+        if cvOn {                                         ; canvas: just note where it is, painted once below
+            if !(tr.HasProp("px") && tr.px = nx && tr.py = ny && tr.HasProp("show") && tr.show = name)
+                tr.px := nx, tr.py := ny, tr.show := name, CV.dirty := true
+        } else {
+            PicSwap(tr.ctl, name, 48, 24)
+            if !(tr.HasProp("px") && tr.px = nx && tr.py = ny) {     ; only redraw when it actually moved
+                SpriteMove(tr.ctl, nx, ny)
+                tr.px := nx, tr.py := ny
+            }
+            if !tr.ctl.Visible
+                tr.ctl.Visible := true
         }
-        if !tr.ctl.Visible
-            tr.ctl.Visible := true
         i++
     }
     if y.trucks.Length
@@ -5530,12 +6516,17 @@ YardTickBody() {
             left += (tr.state != "leave")
         if !left {                                    ; all done
             y.unl := ""
-            MNU.fork.Visible := false
+            YardFork()
             MNU.forkSay.Visible := false
-            MNU.forkSay.Value := "You called?"
-            MNU.forkSay.Move(, , 90)
+            if (now < y.savageUntil && !MNU.party && y.HasProp("savageDone") && y.savageDone >= 4) {   ; savage mode emptied a real line (4+ trucks): the secret party
+                y.savageUntil := 0
+                Stat("afterhours")
+                MNU.secret := true
+                MNU.clicks := [], MNU.partyAt := now      ; your savage clicks don't end it right away
+                SetTimer(() => (MNU.secret && CFG["workmode"] != "On" ? MenuPartyOn(true) : 0), -400)   ; after this tick, not inside it
+            }
         } else if !IsObject(front) && Mod(y.unl.leg, 2) = 0 && now - y.unl.t0 >= 400 {
-            MNU.fork.Visible := false                 ; back inside, waiting for the next truck to pull up
+            YardFork()                                ; back inside, waiting for the next truck to pull up
         } else if IsObject(front) {
             savage := now < y.savageUntil
             legMs := savage ? Max(160, 420 - 50 * left) : 1600   ; savage: faster with a longer line
@@ -5554,22 +6545,25 @@ YardTickBody() {
                 }
                 else if (front.pallets = 0) {         ; back with the last pallet: truck can go
                     front.state := "leave", front.lane := 0
-                    Stat("trucks")
-                    YardTargets()                     ; the line moves up
+                    if savage
+                        y.savageDone := (y.HasProp("savageDone") ? y.savageDone : 0) + 1
+                    Stat("trucks")                    ; the line moves up once it has dropped to the exit lane
                 }
             }
             out := Mod(y.unl.leg, 2) = 0              ; even leg = driving out (empty), odd = back with a pallet
             f := t / legMs
             fx := out ? base + (dest - base) * f : dest - (dest - base) * f
-            PicSwap(MNU.fork, out ? "forklift_empty_r" : (y.unl.HasProp("carry") ? y.unl.carry : "forklift2_l"), 36, 24)
-            MNU.fork.Move(Round(fx), MNU.ground + 1 + (Mod(now // 60, 2)))
-            MNU.fork.Visible := true
+            YardFork(out ? "forklift_empty_r" : (y.unl.HasProp("carry") ? y.unl.carry : "forklift2_l"), Round(fx), MNU.ground + 1 + (Mod(now // 60, 2)))
         }
     }
+    if (cvOn && CV.dirty)                             ; everything that moved, in one picture
+        CV.dirty := false, CvPaint()
     if !busy
         SetTimer(YardTick, 0)
     else {                                            ; menu in the background: animate slower
-        rate := WinActive("ahk_id " MNU.gui.Hwnd) ? (THEME_GLASS ? 80 : MNU.max ? 50 : 40) : 160
+        act := WinActive("ahk_id " MNU.gui.Hwnd)
+        rate := cvOn ? (act ? (GLW.Has(MNU.gui.Hwnd) ? 70 : 30) : 100)    ; canvas: ~30 fps (glass pictures run at their own pace)
+                     : act ? (THEME_GLASS ? 80 : MNU.max ? 50 : 40) : 160
         if (!y.HasProp("rate") || y.rate != rate)
             SetTimer(YardTick, rate), y.rate := rate
     }
@@ -5589,6 +6583,7 @@ PartyEnd() {
         try IniWrite(PARTY_OFF_DAY, INI_FILE, "state", "partyoff")
     }
     MNU.secret := false
+    MNU.partyAt := 0
     SetTimer(() => ShowMenu(true), -30)
 }
 
@@ -5599,6 +6594,7 @@ MenuPartyOn(replay := true) {
     if MNU.secret                                  ; the secret party lasts a minute
         SetTimer(() => (MNU.secret ? PartyEnd() : 0), -60000)
     try MNU.endBtn.Visible := true                 ; visible way out
+    RndSync()
     try {                                          ; tell how to get out
         MNU.knock.Value := "knock 3× on the warehouse to end the party"
         MNU.knock.Move(, , 260)
@@ -5606,6 +6602,7 @@ MenuPartyOn(replay := true) {
         SetTimer(() => (IsObject(MNU.gui) ? (MNU.knock.Visible := false, MNU.knock.Move(, , 160)) : 0), -4000)
     }
     SetTimer(YardArrive, 0), SetTimer(YardTick, 0)          ; no yard at the party
+    CvOff()                                                 ; the party uses the separate pictures
     try {
         for tr in MNU.yard.trucks
             tr.ctl.Visible := false
@@ -5616,6 +6613,7 @@ MenuPartyOn(replay := true) {
     try {
         MNU.gui.BackColor := NIGHT_BG
         try MNU.vp.BackColor := NIGHT_BG, MNU.cg.BackColor := NIGHT_BG
+        RndCorners(NIGHT_BG)                           ; rounded buttons: night corners
         MNU.road.Opt("Background2D2D44")
         for ctl in [MNU.crowd, MNU.lampL, MNU.lampR]
             ctl.Visible := true
@@ -5685,6 +6683,10 @@ GlassDrag(hwnd) {
     if (lastX != mx0 || lastY != my0)
         MenuMoved(0, 0, 0x232, hwnd)                    ; same as dropping it: fresh picture, full screen at the top edge
 }
+OnMessage(0x201, HkOutsideClick)        ; a click in any Haulkey window outside an open pop-up menu closes it
+OnMessage(0x204, HkOutsideClick)        ; (also right-click) - backs up HkTick's 30 ms polling, which can miss a quick click
+OnMessage(0x203, HkOutsideClick)        ; double-clicks arrive as these instead
+OnMessage(0x206, HkOutsideClick)
 OnMessage(0x201, MenuDrag)
 OnMessage(0x232, MenuMoved)              ; WM_EXITSIZEMOVE: finished dragging the menu
 OnMessage(0x231, MenuMoveStart)          ; WM_ENTERSIZEMOVE: started dragging
@@ -5821,8 +6823,8 @@ AchDef("week", "Full Week Haul", "5 weekdays in a row", "beststreak", 5)
 AchDef("days30", "Seasoned Driver", "Used the script on 30 days", "days", 30)
 AchDef("pedal", "Pedal to the Metal", "5 hotkeys in 2 minutes", "pedal", 1)
 AchDef("hammer", "Hammer Down", "50 hotkeys in one day", "daymax", 50)
-AchDef("forklift", "Forklift Certified", "Called the forklift driver out", "forklift", 1)
-AchDef("afterhours", "After Hours", "Found the secret warehouse party", "afterhours", 1)
+AchDef("forklift", "Forklift Certified", "Sent the forklift into savage mode", "forklift", 1)
+AchDef("afterhours", "After Hours", "Emptied the whole yard (4+ trucks) in savage mode", "afterhours", 1)
 AchDef("tgif", "TGIF", "Worked through the Friday party", "tgif", 1)
 AchDef("podreq10", "Paper Chaser", "Asked for 10 PODs", "podreq", 10)
 AchDef("driver25", "Who's Driving?", "25 driver details requests", "driver", 25)
@@ -6228,6 +7230,62 @@ RecapOpenHome() {
 ; The weekly card. force = opened by hand from Home (shows a note instead of staying quiet).
 ; Returns true when a card was shown.
 RecapWeekly(force := false) {
+    if !RecapWeekHasData() {
+        if force
+            try TrayTip("Nothing logged last week yet. The recap fills up as you use Haulkey.", "Haulkey", "Mute")
+        return false
+    }
+    if IsObject(RECAP.wgui)
+        try RECAP.wgui.Destroy()
+    W := 540, X := 22, cw := W - 2 * X
+    g := Gui("+AlwaysOnTop -Caption +ToolWindow")
+    RECAP.wgui := g
+    g.BackColor := UI_BG
+    g.MarginX := 0, g.MarginY := 0
+    g.AddText("x0 y0 w" W " h5 Background" UI_ACCENT)
+    y := RecapWeeklyBody(g, X, 16, cw, 40)
+    g.SetFont("s12 w700 c" UI_DIM, "Segoe UI")
+    g.AddText("x" (W - 44) " y12 w32 h32 Center +0x200 +0x100", "✕").OnEvent("Click", (*) => RecapWeeklyDone("✕"))   ; always-there close
+    colw := (cw - 8) // 2, gap := 8, rw := cw - colw - gap
+    bw := colw
+    g.SetFont("s10 w600 cFFFFFF", "Segoe UI")
+    hm := g.AddText("x" X " y" y " w" bw " h36 Center +0x200 +0x100 Background" UI_ACCENT, "Open Home")
+    hm.OnEvent("Click", RecapWeeklyHome)
+    RECAP.whome := hm.Hwnd
+    g.SetFont("s10 w600 c" UI_TEXT, "Segoe UI")
+    TileBgPic(g, [], X + colw + gap, y, rw, 36)
+    g.AddText("x" (X + colw + gap) " y" y " w" rw " h36 Center +0x200 +0x100 Background" UI_PANEL, "Close").OnEvent("Click", (*) => RecapWeeklyDone("Close button"))
+    g.OnEvent("Escape", (*) => RecapWeeklyDone("Esc (gui)"))
+    g.OnEvent("Close", (*) => RecapWeeklyDone("window close"))
+    H := y + 36 + 22
+    Rounded(g.Hwnd)
+    FrontScreen(&l, &t, &r, &bt)
+    sw := Round(W * A_ScreenDPI / 96), sh := Round(H * A_ScreenDPI / 96)
+    RECAP.wleft := 60000, RECAP.wact := false
+    g.Show("NA x" (l + (r - l - sw) // 2) " y" (t + (bt - t - sh) // 2) " w" W " h" H)   ; NA: never grabs focus from a timer
+    ; no GlassPopup here: solid rounded card, nothing sits between the mouse and the buttons
+    try {
+        HotIf(RecapCardUp)
+        Hotkey("~Escape", (*) => RecapEscape(), "On")
+    }
+    HotIf()
+    SetTimer(RecapWeeklyTick, 250)
+    Log("recap: shown")
+    return true
+}
+
+; Anything logged last week (calls, PODs, time saved, detention $)?
+RecapWeekHasData() {
+    daily := TileDailyMap(), ser := RecapData(daily)
+    sm := Mod(A_WDay + 5, 7), any := 0
+    for mt in ["c:call", "c:pod", "c:s", "c:money"]
+        any += RecapSum(ser[mt], sm + 1, sm + 7)
+    return any > 0
+}
+
+; The weekly recap itself (the card and the Recaps page share it): title, charts, chips.
+; Starts at y0, cw wide (closeW = room kept free at the top right). Returns the y under it.
+RecapWeeklyBody(g, X, y0, cw, closeW := 0) {
     daily := TileDailyMap(), ser := RecapData(daily)
     sm := Mod(A_WDay + 5, 7)                                 ; days since Monday
     a := sm + 1, b := sm + 7, pa := sm + 8, pb := sm + 14    ; last week / the week before, as "days ago"
@@ -6237,15 +7295,7 @@ RecapWeekly(force := false) {
         cur[mt[1]] := RecapSum(ser[mt[1]], a, b), prv[mt[1]] := RecapSum(ser[mt[1]], pa, pb)
         any += cur[mt[1]]
     }
-    if (any <= 0) {
-        if force
-            try TrayTip("Nothing logged last week yet. The recap fills up as you use Haulkey.", "Haulkey", "Mute")
-        return false
-    }
-    if IsObject(RECAP.wgui)
-        try RECAP.wgui.Destroy()
     rangeTxt := FormatTime(DateAdd(A_Now, -b, "Days"), "MMM d") " - " FormatTime(DateAdd(A_Now, -a, "Days"), "MMM d")
-    W := 540, X := 22, cw := W - 2 * X
     ; --- data: last week vs the week before vs the best of the 4 before that (running totals Mon-Fri) ---
     wsr := TileMetricSeries("c:all", 42, daily)
     wrow := (wk) => RecapWeekRow(wsr, sm, wk)
@@ -6265,22 +7315,15 @@ RecapWeekly(force := false) {
     else
         vtxt := "A dead heat with the week before (" Thou(lt) " actions)", vcol := UI_DIM
     medal := (lt > 0 && lt >= bt && bt > 0)
-    g := Gui("+AlwaysOnTop -Caption +ToolWindow")
-    RECAP.wgui := g
-    g.BackColor := UI_BG
-    g.MarginX := 0, g.MarginY := 0
-    g.AddText("x0 y0 w" W " h5 Background" UI_ACCENT)
     g.SetFont("s9 w700 c" UI_ACCENT, "Segoe UI")
-    g.AddText("x" X " y16 w" (cw - 40), "LAST WEEK  ·  " rangeTxt)
+    g.AddText("x" X " y" y0 " w" (cw - closeW) "", "LAST WEEK  ·  " rangeTxt)
     g.SetFont("s16 w700 c" UI_TEXT, "Segoe UI")
-    g.AddText("x" X " y34 w" (cw - 40) " h30 +0x200", "Did you beat the week before?")
+    g.AddText("x" X " y" (y0 + 18) " w" (cw - closeW) " h30 +0x200", "Did you beat the week before?")
     g.SetFont("s10 w600 c" vcol, "Segoe UI")
-    g.AddText("x" X " y64 w" cw " h20 +0x200", vtxt (medal ? "   ★ best of the last 5 weeks" : ""))
-    g.SetFont("s12 w700 c" UI_DIM, "Segoe UI")
-    g.AddText("x" (W - 44) " y12 w32 h32 Center +0x200 +0x100", "✕").OnEvent("Click", (*) => RecapWeeklyDone("✕"))   ; always-there close
+    g.AddText("x" X " y" (y0 + 48) " w" cw " h20 +0x200", vtxt (medal ? "   ★ best of the last 5 weeks" : ""))
     ; --- row 1: the wow lines + stacked columns by type ---
     colw := (cw - 8) // 2, gap := 8                          ; ONE column split + ONE gap for row 1, the chips and the buttons
-    y := 94, lw := colw, rw := cw - colw - gap, th := 176, ch := th - 30
+    y := y0 + 78, lw := colw, rw := cw - colw - gap, th := 176, ch := th - 30
     RecapTile(g, [], X, y, lw, th, "RUNNING TOTAL, MON-FRI")
     nm2 := (bestW = 2) ? "Week before (best) " Thou(pt) : "Week before " Thou(pt)
     sers := [r1, r2], cls := [UI_ACCENT, UI_DIM], nms := ["Last week " Thou(lt), nm2], dsh := [false, true]
@@ -6324,32 +7367,7 @@ RecapWeekly(force := false) {
     chh := 46, keys := RecapTopKeys(daily, a, b, 1)
     RecapChip(g, X, y, colw, chh, "DETENTION $ LAST WEEK", "$" Money(cur["c:money"]), UI_GOLD)
     RecapChip(g, X + colw + gap, y, rw, chh, "HOTKEY OF THE WEEK", keys.Length ? RecapKeyName(keys[1][2]) "  ·  " Thou(keys[1][1]) "×" : "none yet", UI_ACCENT)
-    y += chh + 14
-    bw := colw
-    g.SetFont("s10 w600 cFFFFFF", "Segoe UI")
-    hm := g.AddText("x" X " y" y " w" bw " h36 Center +0x200 +0x100 Background" UI_ACCENT, "Open Home")
-    hm.OnEvent("Click", RecapWeeklyHome)
-    RECAP.whome := hm.Hwnd
-    g.SetFont("s10 w600 c" UI_TEXT, "Segoe UI")
-    TileBgPic(g, [], X + colw + gap, y, rw, 36)
-    g.AddText("x" (X + colw + gap) " y" y " w" rw " h36 Center +0x200 +0x100 Background" UI_PANEL, "Close").OnEvent("Click", (*) => RecapWeeklyDone("Close button"))
-    g.OnEvent("Escape", (*) => RecapWeeklyDone("Esc (gui)"))
-    g.OnEvent("Close", (*) => RecapWeeklyDone("window close"))
-    H := y + 36 + 22
-    Rounded(g.Hwnd)
-    FrontScreen(&l, &t, &r, &bt)
-    sw := Round(W * A_ScreenDPI / 96), sh := Round(H * A_ScreenDPI / 96)
-    RECAP.wleft := 60000, RECAP.wact := false
-    g.Show("NA x" (l + (r - l - sw) // 2) " y" (t + (bt - t - sh) // 2) " w" W " h" H)   ; NA: never grabs focus from a timer
-    ; no GlassPopup here: solid rounded card, nothing sits between the mouse and the buttons
-    try {
-        HotIf(RecapCardUp)
-        Hotkey("~Escape", (*) => RecapEscape(), "On")
-    }
-    HotIf()
-    SetTimer(RecapWeeklyTick, 250)
-    Log("recap: shown")
-    return true
+    return y + chh + 14
 }
 RecapCardUp(*) => IsObject(RECAP.wgui) || IsObject(RECAP.dgui) || IsObject(HOL.gui) || IsObject(FILL_CARD.gui)   ; (holiday + fill cards share this Esc)
 RecapEscape() {
@@ -6397,6 +7415,8 @@ RecapWeeklyTick() {
 RecapClickAny(wParam, lParam, msg, hwnd) {
     try {
         root := DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr")
+        if (RECAP.HasOwnProp("shownAt") && A_TickCount < RECAP.shownAt + 300)
+            return                                     ; the click that opened it (Recaps menu), not a click to close (~0.5 s)
         if (IsObject(RECAP.wgui) && root = RECAP.wgui.Hwnd && hwnd != RECAP.whome)
             SetTimer(() => RecapWeeklyDone("click"), -10)
         else if (IsObject(RECAP.dgui) && root = RECAP.dgui.Hwnd) {
@@ -6436,21 +7456,177 @@ RecapTip(daily) {
     }
     if cands.Length
         return "Tip: you haven't used `"" StrReplace(cands[Random(1, cands.Length)], "&&", "&") "`" in 2 weeks. It's in the Shortcuts tab."
-    tips := ["Tip: Templates on Home swaps your whole dashboard in one click."
+    tips := ["Tip: Home has 8 pages. Press ← → or let them turn by themselves (Settings)."
            , "Tip: right-click any tile on Home to change its chart or numbers."
            , "Tip: Ctrl+Alt+H opens this menu any time, Esc tucks it away."
-           , "Tip: Customize on Home lets you rearrange and resize the tiles."]
+           , "Tip: click ✎ on Home to rearrange, resize or add tiles."]
     return tips[Random(1, tips.Length)]
 }
 
 ; The small corner card: yesterday's numbers vs the day before. Returns true when shown.
-RecapDaily() {
-    daily := TileDailyMap()
-    ya := RecapWorkAgo(1)                                    ; last workday (Tuesday: Monday)
+; =====================================================================
+;  RECAPS PAGE (sidebar): the last workday and last week, right in the menu.
+;  Both views are built once; the two pills at the top switch between them.
+; =====================================================================
+CtlSet(g) {
+    m := Map()
+    for hw, ctl in g
+        m[hw] := true
+    return m
+}
+CtlNew(g, before, list) {
+    for hw, ctl in g
+        if !before.Has(hw)
+            list.Push(ctl)
+}
+
+MenuRecapTab(g, x, top, w) {
+    MNU.tabRecap := [], MNU.recapDay := [], MNU.recapWeek := [], MNU.recapPill := Map()
+    if !MNU.HasProp("recapView") || (MNU.recapView != "day" && MNU.recapView != "week")
+        MNU.recapView := "day"
+    before := CtlSet(g)
+    trackCol := Mix(UI_ACCENT, UI_PANEL, 0.30), pw := 120, tw := 2 * pw + 12
+    try {
+        trk := g.AddPicture("x" x " y" top " w" tw " h32", "HBITMAP:" RoundBmp(tw, 32, trackCol, 12, "both", UI_BG))
+        RND[trk.Hwnd] := {ctl: trk, pic: trk, w: tw, h: 32, r: 12, side: "both", col: trackCol, corner: UI_BG, keep: false}
+    }
+    for i, v in [["day", "Last workday"], ["week", "Last week"]] {
+        on := (MNU.recapView = v[1])
+        g.SetFont("s9 " (on ? "w700 cFFFFFF" : "w600 c" UI_TEXT), "Segoe UI")
+        pt := g.AddText("x" (x + 4 + (i - 1) * (pw + 4)) " y" (top + 4) " w" pw " h24 Center +0x200 +0x100 Background" (on ? UI_ACCENT : UI_PANEL), v[2])
+        pt.OnEvent("Click", RecapViewFn(v[1]))
+        RoundCtl(pt, 7, "both", on ? UI_ACCENT : UI_PANEL, trackCol)
+        MNU.recapPill[v[1]] := pt
+    }
+    CtlNew(g, before, MNU.tabRecap)
+    before := CtlSet(g)
+    yd := RecapDayView(g, x, top + 46, w)
+    CtlNew(g, before, MNU.recapDay)
+    before := CtlSet(g)
+    yw := RecapWeekView(g, x, top + 46, w)
+    CtlNew(g, before, MNU.recapWeek)
+    MNU.recapH := Map("day", yd, "week", yw)
+    return Max(yd, yw) - top
+}
+
+; Builds the Recaps page into the open menu (once per menu build). Returns its bottom y.
+RecapTabBuild() {
+    if !IsObject(MNU.recapArgs) || MNU.tabRecap.Length
+        return 0
+    a := MNU.recapArgs, bottom := 0, before := CtlSet(MNU.cg)
+    wasCrit := A_IsCritical
+    Critical("On")                                     ; built in one go, with painting off: no half-built page on screen
+    shown := DllCall("IsWindowVisible", "Ptr", MNU.cg.Hwnd)
+    if shown
+        DllCall("SendMessageW", "Ptr", MNU.cg.Hwnd, "UInt", 0x0B, "Ptr", 0, "Ptr", 0)   ; WM_SETREDRAW off
+    try bottom := a[2] + MenuRecapTab(MNU.cg, a[1], a[2], a[3])
+    catch {                                            ; never break the menu over a recap: hide what got half built
+        MNU.recapH := Map("day", 0, "week", 0), MNU.tabRecap := [], MNU.recapDay := [], MNU.recapWeek := []
+        for hw, ctl in MNU.cg
+            if !before.Has(hw)
+                try ctl.Visible := false
+        Log("recap page: could not be built")
+        MNU.recapArgs := ""                            ; no second try until the menu is built again
+    }
+    if !bottom || MNU.tab != "recap" {                ; (MenuShowTab sorts out which view shows; hide it all until then)
+        for ctl in MNU.tabRecap
+            try ctl.Visible := false
+    }
+    for ctl in MNU.recapDay
+        try ctl.Visible := false
+    for ctl in MNU.recapWeek
+        try ctl.Visible := false
+    try if (bottom && MNU.HasProp("divider") && IsObject(MNU.divider)) {
+        MNU.divider.GetPos(, &dy, , &dh)
+        MNU.divider.Move(, , , Max(dh, bottom + 10 - 16 - dy))
+    }
+    if shown {
+        DllCall("SendMessageW", "Ptr", MNU.cg.Hwnd, "UInt", 0x0B, "Ptr", 1, "Ptr", 0)   ; painting back on
+        DllCall("RedrawWindow", "Ptr", MNU.cg.Hwnd, "Ptr", 0, "Ptr", 0, "UInt", 0x185)
+    }
+    Critical(wasCrit ? "On" : "Off")
+    MNU.tabH["recap"] := Max(MNU.leftBottom, MNU.recapH[MNU.recapView = "week" ? "week" : "day"]) + 10
+    return bottom
+}
+
+RecapViewFn(v) => (*) => RecapView(v)
+RecapView(v) {
+    try {
+        MNU.recapView := v
+        for key, pt in MNU.recapPill
+            ColSet(pt, key = v ? UI_ACCENT : UI_PANEL, key = v ? "FFFFFF" : UI_TEXT)
+        MNU.tabH["recap"] := Max(MNU.leftBottom, MNU.recapH[v]) + 10
+        MenuShowTab("recap")
+    }
+}
+
+; The "nothing yet" block of the Recaps page. Returns the y under it.
+RecapEmpty(g, x, y, w, cap, title, txt) {
+    g.SetFont("s9 w700 c" UI_ACCENT, "Segoe UI")
+    g.AddText("x" x " y" y " w" w, cap)
+    g.SetFont("s16 w700 c" UI_TEXT, "Segoe UI")
+    g.AddText("x" x " y" (y + 18) " w" w " h30 +0x200", title)
+    TileBgPic(g, [], x, y + 58, w, 64)
+    g.SetFont("s9 w400 c" UI_DIM, "Segoe UI")
+    g.AddText("x" (x + 14) " y" (y + 66) " w" (w - 28) " h48 +0x200 Background" UI_PANEL, txt)
+    return y + 58 + 64 + 12
+}
+
+; Last workday. If nothing was logged that day, the latest workday (up to 2 weeks back) that has numbers.
+RecapDayView(g, x, y, w) {
+    daily := TileDailyMap(), last := RecapWorkAgo(1), ya := -1
+    for d in RecapWorkDays(1, 10)
+        if IsObject(RecapPickAct(daily, d)) {
+            ya := d
+            break
+        }
+    lastDay := DateAdd(A_Now, -last, "Days")
+    if (ya < 0)
+        return RecapEmpty(g, x, y, w, "LAST WORKDAY  ·  " StrUpper(FormatTime(lastDay, "dddd, MMM d"))
+            , "Nothing logged on " FormatTime(lastDay, "dddd") " yet"
+            , "The recap fills in by itself: every hotkey you use on a workday is counted. Check back after a day with Haulkey running.")
+    day := DateAdd(A_Now, -ya, "Days"), wd := FormatTime(day, "dddd")
+    c := RecapDayData(daily, ya, StrUpper(wd), FormatTime(day, "ddd"))
+    g.SetFont("s9 w700 c" UI_ACCENT, "Segoe UI")
+    g.AddText("x" x " y" y " w" w, (ya = last ? "LAST WORKDAY" : "LATEST WORKDAY WITH NUMBERS") "  ·  " StrUpper(FormatTime(day, "dddd, MMM d")))
+    g.SetFont("s16 w700 c" UI_TEXT, "Segoe UI")
+    g.AddText("x" x " y" (y + 18) " w" w " h30 +0x200", wd " was " c.act.title)
+    g.SetFont("s10 w600 c" c.vcol, "Segoe UI")
+    g.AddText("x" x " y" (y + 48) " w" w " h20 +0x200", c.cnt " " (c.cnt = 1 ? c.act.one : c.act.many) "  ·  " c.vtxt)
+    y += 74
+    if (ya != last) {
+        g.SetFont("s9 w400 c" UI_DIM, "Segoe UI")
+        g.AddText("x" x " y" y " w" w " h18 +0x200", "Nothing was logged on " FormatTime(lastDay, "dddd") ", so this is the last workday that has numbers.")
+        y += 24
+    }
+    if (w >= 560) {                                          ; wide: the four graph sets in two rows of two
+        cw := (w - 12) // 2, cw2 := w - 12 - cw
+        y := Max(RecapDailyLay0(g, [], x, y, cw, c), RecapDailyLay1(g, [], x + cw + 12, y, cw2, c))
+        y := Max(RecapDailyLay2(g, [], x, y, cw, c), RecapDailyLay3(g, [], x + cw + 12, y, cw2, c))
+    } else {
+        y := RecapDailyLay0(g, [], x, y, w, c)
+        y := RecapDailyLay1(g, [], x, y, w, c)
+        y := RecapDailyLay2(g, [], x, y, w, c)
+        y := RecapDailyLay3(g, [], x, y, w, c)
+    }
+    return y
+}
+
+RecapWeekView(g, x, y, w) {
+    sm := Mod(A_WDay + 5, 7)
+    if !RecapWeekHasData()
+        return RecapEmpty(g, x, y, w, "LAST WEEK  ·  " FormatTime(DateAdd(A_Now, -(sm + 7), "Days"), "MMM d") " - " FormatTime(DateAdd(A_Now, -(sm + 1), "Days"), "MMM d")
+            , "Nothing logged last week yet"
+            , "The weekly recap compares last week with the week before. It fills in as you use Haulkey.")
+    return RecapWeeklyBody(g, x, y, w)
+}
+
+; One workday's recap data (ya = days ago), or "" when nothing was logged that day.
+; word / short: how the charts name that day ("YESTERDAY" / "Yest" on the corner card).
+RecapDayData(daily, ya, word := "YESTERDAY", short := "Yest") {
     act := RecapPickAct(daily, ya)
-    if !IsObject(act)                                        ; yesterday has no data: stay quiet
-        return false
-    RecapDailyClose()
+    if !IsObject(act)
+        return ""
     cnt := RecapActCount(daily, act, ya), usual := RecapUsual(daily, act, ya)
     wdn := FormatTime(DateAdd(A_Now, -ya, "Days"), "dddd")
     if !usual.n
@@ -6461,13 +7637,25 @@ RecapDaily() {
         vtxt := "▼ " (usual.avg - cnt) " below a usual " wdn, vcol := UI_BAD
     else
         vtxt := "right on a usual " wdn, vcol := UI_DIM
-    ; last 10 workdays of this activity, oldest first (the last point is yesterday)
-    wl := RecapWorkDays(ya, 10), c := {daily: daily, act: act, ya: ya, cnt: cnt, ser: [], xl: [], sum: 0}
+    ; last 10 workdays of this activity, oldest first (the last point is that day)
+    wl := RecapWorkDays(ya, 10), c := {daily: daily, act: act, ya: ya, cnt: cnt, ser: [], xl: [], sum: 0
+        , word: word, short: short, vtxt: vtxt, vcol: vcol, wdn: wdn}
     Loop wl.Length {
         d := wl[wl.Length - A_Index + 1], v := RecapActCount(daily, act, d)
         c.ser.Push(v), c.sum += v
-        c.xl.Push(A_Index = wl.Length ? "Yest" : FormatTime(DateAdd(A_Now, -d, "Days"), "ddd"))
+        c.xl.Push(A_Index = wl.Length ? short : FormatTime(DateAdd(A_Now, -d, "Days"), "ddd"))
     }
+    return c
+}
+
+RecapDaily() {
+    daily := TileDailyMap()
+    ya := RecapWorkAgo(1)                                    ; last workday (Tuesday: Monday)
+    c := RecapDayData(daily, ya)
+    if !IsObject(c)                                          ; yesterday has no data: stay quiet
+        return false
+    RecapDailyClose()
+    act := c.act, cnt := c.cnt, vtxt := c.vtxt, vcol := c.vcol
     last := -1                                               ; the graph set rotates: never the same one two days in a row
     try last := Integer(IniRead(INI_FILE, "state", "recap_layout", -1))
     lay := (last < 0 || last > 3) ? Random(0, 3) : Mod(last + 1, 4)
@@ -6525,7 +7713,7 @@ RecapDailyLay0(g, ls, x, y, w, c) {
         if (n > 0)
             mix.Push({a: a, n: n})
     }
-    RecapTile(g, ls, x, y, w, 98, "WHAT YESTERDAY WAS MADE OF")
+    RecapTile(g, ls, x, y, w, 98, "WHAT " c.word " WAS MADE OF")
     if mix.Length {
         ser := [], cols := [], names := [], tot := [], mets := []
         while mix.Length {
@@ -6549,7 +7737,7 @@ RecapDailyLay1(g, ls, x, y, w, c) {
     RecapChart(g, ls, x + 8, y + 22, w - 16, 84, "col", [c.ser], [col], [c.act.many], [c.sum], 10, ["c:all"], {xl: c.xl})
     y += 122
     keys := RecapTopKeys(c.daily, c.ya, c.ya, 4)
-    RecapTile(g, ls, x, y, w, 94, "YESTERDAY'S TOP HOTKEYS")
+    RecapTile(g, ls, x, y, w, 94, c.word "'S TOP HOTKEYS")
     if keys.Length {
         ser := [], cols := [], names := [], tot := [], mets := []
         for it in keys
@@ -6602,7 +7790,7 @@ RecapDailyLay3(g, ls, x, y, w, c) {
     xl := []
     Loop 7
         xl.Push(FormatTime(DateAdd(A_Now, -(c.ya + 7 - A_Index), "Days"), "ddd"))     ; the 7 days ending yesterday's workday
-    xl[7] := "Yest"
+    xl[7] := c.short
     for cat in cats {
         s := [], t := 0
         Loop 7 {
@@ -7403,7 +8591,11 @@ GdipSeg(gfx, argb, pw, x1, y1, x2, y2) {
 
 ; The chart bitmap of a metric tile (wl x hl logical px). ser = one value array per metric (oldest -> newest).
 TileChartBmp(wl, hl, typ, ser, cols, names, tot, n, mets, curTot, prevTot, ex := "") {
+    global CHART_LAST
     bg := UI_PANEL, dimC := UI_DIM, txtC := UI_TEXT, w := wl, h := hl, m := ser.Length
+    ; what's drawn where, for the hover info (TilePic hands it to the menu)
+    CHART_LAST := {typ: typ, n: n, ser: ser, names: names, mets: mets, tot: tot, w: wl, h: hl
+                 , xl: (IsObject(ex) && ex.HasProp("xl")) ? ex.xl : ""}
     cv := GdipCanvas(wl, hl, bg), gfx := cv.gfx
     tx := {gfx: gfx, ff: 0, sf: []}, err := ""
     try {
@@ -7531,6 +8723,7 @@ TileChartBmp(wl, hl, typ, ser, cols, names, tot, n, mets, curTot, prevTot, ex :=
         } else if (typ = "heat") {
             lw := Min(64, w * 0.3), gx := lw + 4, gw := w - gx, gh := h - 16, cwd := gw / n
             mr := Min(m, Max(1, Floor(gh / 12))), rowH := gh / mr          ; rows that fit (>= 12 high)
+            CHART_LAST.gx := gx, CHART_LAST.cwd := cwd, CHART_LAST.rowH := rowH, CHART_LAST.mr := mr
             for i, s in ser {
                 if (i > mr)
                     break
@@ -7556,6 +8749,7 @@ TileChartBmp(wl, hl, typ, ser, cols, names, tot, n, mets, curTot, prevTot, ex :=
             if (cut && fit > 1)
                 fit -= 1
             mr := Min(m, fit), rowH := h / (mr + (cut ? 1 : 0)), bh := Max(2, Min(22, rowH - 6))
+            CHART_LAST.rowH := rowH, CHART_LAST.mr := mr
             lw := Min(Max(40, w * 0.32), 110), bx := lw + 4, bmw := Max(4, w - bx - vw - 4)
             if cut
                 GdipTxt(tx, "+" (m - mr) " more", 0, mr * rowH, w, rowH, dimC, 10)
@@ -7634,6 +8828,8 @@ TileChartBmp(wl, hl, typ, ser, cols, names, tot, n, mets, curTot, prevTot, ex :=
             GdipTxt(tx, "0", 0, py1 - 8, lm - 3, 16, dimC, 9.5, false, 2)
             isCol := (typ = "col" || typ = "stack")
             pitch := isCol ? (px1 - px0) / n : (px1 - px0) / Max(1, n - 1)
+            CHART_LAST.px0 := px0, CHART_LAST.px1 := px1, CHART_LAST.isCol := isCol, CHART_LAST.pitch := pitch
+            CHART_LAST.len := (hasEx && ex.HasProp("len")) ? ex.len : ""
             step := Max(1, Ceil(34 / pitch))
             Loop n {                                   ; x labels, thinned back from today
                 if (Mod(n - A_Index, step) != 0)
@@ -8661,6 +9857,7 @@ ReplyPicker() {
     Rounded(g.Hwnd)
     sw := Round(W * A_ScreenDPI / 96), sh := Round(H * A_ScreenDPI / 96)
     g.Show("NA x" (al + (ar - al - sw) // 2) " y" (at2 + (ab - at2 - sh) // 2) " w" W " h" H)
+    CardUp(g.Hwnd)                                       ; Home's page turn waits while this is up
     GlassPopup(g)                                        ; glass theme: see-through like the menu
     KeyWait("Ctrl", "T1"), KeyWait("Alt", "T1")
     Loop {
@@ -9024,7 +10221,7 @@ PickerSuggest(items) {
     if (txt = "")
         return {idx: 0, why: ""}
     podWhy := PodEvidence(txt)
-    rules := [["i)\blumper\b", "lumper", "lumper mentioned"]
+    rules := [["i)\blumper\b", "lumper", "Lumper mentioned"]
             , podWhy != "" ? ["i)[\s\S]", "reply", podWhy] : ["i)(*FAIL)", "reply", ""]
             , ["i)\bdetention\b|\bwaiting\b|wait\s+time", "detention", "detention / waiting"]
             , ["i)\bETA\b|where\s+is|\bstatus\b", "eta", "asking for ETA / status"]
@@ -9060,7 +10257,7 @@ TourPages() {
           , ["Copy the load summary first", "Keys marked 📋 in the menu need the load summary. Select it in our system, press Ctrl+C, then press the key.`n`n"
                 . "Without a copied summary, Haulkey reads the open email instead, which can miss details."]
           , ["Nothing is sent without you", k("forward") "   fills in the customer emails. You press Send.`n`n"
-                . k("sendsnooze") "   shows who the email goes to first. Enter sends, Esc cancels. Then pick a snooze time (it goes after " secs " s).`n`n"
+                . k("sendsnooze") "   shows who the email goes to with the snooze times. Press a number to send + snooze, Enter for your last pick, Esc cancels.`n`n"
                 . k("snooze") "   snoozes without sending anything."]
           , ["If something goes wrong", k("stop") "   stops whatever is running`n" k("off") "   turns Haulkey off`n`n"
                 . "Text lands in the wrong place? Menu > Settings > Speed > Slow.`n`n"
@@ -9097,20 +10294,26 @@ TourStart() {
             steps.Push({id: "more", title: "The ••• button"
                 , text: "Click ••• on any tile (or right-click it) to pick the chart type, what it shows, the range, the colours and the size. Make it yours."})
         if IsObject(MNU.tourTpl)
-            steps.Push({id: "tpl", title: "Templates"
-                , text: "Can't be bothered to arrange tiles? Pick a ready-made layout. 'My layout' brings yours back whenever you want."})
+            steps.Push({id: "tpl", title: "Pages and the ✎ button"
+                , text: "Home has pages: Today, Week, Money and time, Mission control, Heat and rhythm, Records, Drivers and Overview. Click a name or press ← → (or let them turn by themselves: Settings > Rotate Home pages). Click ✎ to customize the page you're on: move, swap, resize or add tiles."})
         if !MNU.max
             steps.Push({id: "grip", title: "Stretch me"
                 , text: "Grab this ◢ corner and drag to make the menu as big (or as small) as you like. I remember the size."})
     }
+    kk := (id) => StrReplace(KeyText(BINDS.Has(id) ? BINDS[id] : BINDS_DEF[id][1]), "  ", "+")
     steps.Push({id: "keys", title: "Your main hotkeys"
-        , text: "Here's your list. After the tour, click a key to change it.`n`n" pages[3][2]})
+        , text: "Here's your list. After the tour, click a key to change it. Three to start with:`n`n"
+            . kk("reply") "   reads the email, then a card: H = thanks for hauling, U = thanks for the update, Enter = its guess.`n"
+            . kk("confirm") "   the call card: check, ask, done, then Enter replies and copies the note.`n"
+            . kk("picker") "   every reply and request in one list, best guess on top."})
+    steps.Push({id: "keys", title: "Nothing goes out without you"
+        , text: "Haulkey types, you press Send.`n`n" pages[3][2]})
     steps.Push({id: "tray", title: "I live here"
-        , text: "Close the menu and I keep working down here in the tray. Right-click me for the options (double-click opens the menu)."})
+        , text: "Close the menu and I keep working down here in the tray. Right-click me for the options, double-click to open the menu."})
     steps.Push({id: "copy", title: "What to copy"
         , text: "This is what Haulkey reads. Copy all of it and the 📋 keys do the rest.`n`nDrag from the load number down to Booked Equipment, then Ctrl+C."})
     steps.Push({id: "done", title: "That's it!"
-        , text: "You're all set. Keys marked 📋 need the load summary copied first (Ctrl+C), then press the key.`n`n" pages[4][2]})
+        , text: "You're all set. If something goes wrong:`n`n" pages[4][2] "`n`nWant this tour again? Menu > Settings > Show the quick tour again."})
     TOUR.steps := steps
     if !TOUR.hk {                                        ; Esc / Enter / arrows, only while the tour is up
         TOUR.hk := true
@@ -9658,7 +10861,8 @@ Field(raw, label) {
 IsFieldLabel(v) => RegExMatch(Trim(v), "i)^(Special\s*(Requirements|Services|Instructions)|Load\s*Notes|Notes|Comments|Commodity"
     . "|Weight|Equipment|Tracking\s*Type|Loaded\s*Miles|Total\s*Miles|Miles\s*to\s*Pick\s*-?up|Booked\s*(Price|Date\s*/\s*Time|With|Empty\s*City.*)"
     . "|Carrier(\s*Name)?|Driver\s*(Information|[12]\s*(Name|Phone(\s*Number)?))|Tractor\s*Number|Trailer\s*Number|Phone\s*Number"
-    . "|Empty\s*(City.*|Date\s*/\s*Time)|Load\s*ID|Ordered\s*By|Primary\s*Contact|Carrier\s*Contact|Stop\s*Information|Load\s*Story)\s*:?\s*\*?$")
+    . "|Empty\s*(City.*|Date\s*/\s*Time)|Load\s*ID|Ordered\s*By|Primary\s*Contact|Carrier\s*Contact|Stop\s*Information|Load\s*Story"
+    . "|Stops|Total\s*Weight|Booked\s*By|Status|Last\s*Update|Origin|Destination|MacroPoint|Temperature|Pieces|Reference(\s*#)?|Client|Owned\s*By|Pro\s*Number|Booked\s*Equipment|(Equipment|Carrier|Booking)\s*Information)\s*:?\s*\*?$")   ; the next labels on the load page
 
 ; The TMS shows grey filler text in empty boxes ("No Tractor Number",
 ; "Driver 1 Phone", "No Equipment"). That isn't real data: treat it as empty.
@@ -9667,6 +10871,8 @@ Placeholder(v) {
     return v = "" || v = "-" || v = "--"
         || RegExMatch(v, "i)^(N/?A|none|null|unknown|tbd|not\s+(provided|assigned|set|available))$")
         || RegExMatch(v, "i)^no(\s+[a-z#]+){1,3}$")                                         ; No Tractor Number
+        || RegExMatch(v, "i)^(no|none|nothing)(\s+(special|additional|extra|other|specific))?(\s+(services?|requirements?|instructions?|notes?))?(\s+(required|needed|listed|noted|requested))?\W*$")   ; "No special services required"
+        || RegExMatch(v, "i)^(none|n/a|nothing)[.!]*$")
         || RegExMatch(v, "i)^(driver|tractor|trailer|truck|phone|empty|email|contact)\b[\w\s#/,]*\b(name|phone|number|city|date|time|st|email|#)\s*$")   ; Driver 1 Phone
 }
 
@@ -9757,6 +10963,17 @@ CallData(raw) {
         , status: RegExMatch(raw, "i)Checked[\s-]*In|At\s*Pick\s*up|Arrived") ? "on site" : RegExMatch(raw, "i)\bBooked\b") ? "empty" : ""}
     if (d.services = "Weight")                      ; empty cell swallowed the next label
         d.services := ""
+    ; reefer loads list "Temp Req: 33° - 33°" under Special Services: that's the temperature, not a service
+    d.temp := ""
+    if RegExMatch(d.services, "i)\bTemp(?:erature)?\s*Req\w*\s*:?\s*(-?\d+(?:\.\d+)?)\s*°?(?:\s*F\b)?(?:\s*(?:-|–|to)\s*(-?\d+(?:\.\d+)?)\s*°?(?:\s*F\b)?)?", &tm) {
+        d.temp := tm[1] "°" ((tm[2] != "" && tm[2] != tm[1]) ? " - " tm[2] "°" : "")
+        d.services := Trim(StrReplace(d.services, tm[0]), " `t,;|/-")
+        if (Placeholder(d.services) || IsFieldLabel(d.services))
+            d.services := ""
+    }
+    for f in ["services", "req"]                    ; "0" / "0 services" in these boxes = nothing listed
+        if RegExMatch(d.%f%, "i)^0(\s+(special\s+)?(services?|requirements?))?\W*$")
+            d.%f% := ""
     if RegExMatch(d.miles, "^[\d,.]+$")             ; "1,054" (Total Miles) -> "1,054 mi"
         d.miles .= " mi"
     ; an empty cell in the email makes the next line look like the value: drop those
@@ -9857,10 +11074,11 @@ CallNote(d, c) {
     } else {
         when := ""
         et := CardTime(c.emptyTime)                          ; "12/07/2026 18:00 CT" -> on Dec 7 at 18:00 (no zone label)
+        ezl := ZoneLabel(c.emptyTime)                        ; CT is the default, other zones are said
         if (et.mins >= 0 && et.date != "")
-            when := " on " FormatTime(et.date "000000", "MMM d") " at " Format("{:02}:{:02}", et.mins // 60, Mod(et.mins, 60))
+            when := " on " FormatTime(et.date "000000", "MMM d") " at " Format("{:02}:{:02}", et.mins // 60, Mod(et.mins, 60)) (ezl != "" && ezl != "CT" ? " " ezl : "")
         else if (et.mins >= 0 && !RegExMatch(c.emptyTime, "[A-Za-z]{3}"))
-            when := " at " Format("{:02}:{:02}", et.mins // 60, Mod(et.mins, 60))
+            when := " at " Format("{:02}:{:02}", et.mins // 60, Mod(et.mins, 60)) (ezl != "" && ezl != "CT" ? " " ezl : "")
         else if RegExMatch(c.emptyTime, "^(.*?)\s+(\d{1,2}:\d{2}.*)$", &m) && Trim(m[1]) != ""
             when := " on " Trim(m[1]) " at " m[2]            ; "Nov 12 00:00" -> on Nov 12 at 00:00
         else if (c.emptyTime != "")
@@ -9893,7 +11111,8 @@ CallNote(d, c) {
     if (equip != "")
         line .= (line = "" ? "" : "`r`n") equip "."
     aware := []
-    for pair in [[d.req, "the special requirements"], [d.services, "the special services"], [d.notes, "the load notes"]]
+    for pair in [[d.req, "the special requirements"], [d.services, "the special services"], [d.notes, "the load notes"]
+               , [d.HasOwnProp("temp") ? d.temp : "", "the temperature (" (d.HasOwnProp("temp") ? d.temp : "") ")"]]
         if (pair[1] != "")
             aware.Push(pair[2])
     if aware.Length {
@@ -9920,12 +11139,12 @@ WxStateName(ab) {
     return m.Has(ab) ? m[ab] : ""
 }
 
-; async GET; returns the request or ""
-WxReq(url) {
+; async GET; returns the request or "". tmo = send/receive timeout in ms (the route lookup gives slow servers longer)
+WxReq(url, tmo := 4000) {
     try {
         req := ComObject("WinHttp.WinHttpRequest.5.1")
         req.Open("GET", url, true)
-        req.SetTimeouts(3000, 3000, 4000, 4000)
+        req.SetTimeouts(tmo > 4000 ? 8000 : 3000, tmo > 4000 ? 8000 : 3000, tmo, tmo)
         req.SetRequestHeader("User-Agent", "Haulkey")
         req.Send()
         return req
@@ -10075,7 +11294,7 @@ WeatherFetch(pl, cb) {
     Next() {
         g := WX_GEO.Has(ck) ? WX_GEO[ck] : ""
         if !(IsObject(g) && (g.ok || A_TickCount - g.t < 600000))
-            return Go("geo", "https://geocoding-api.open-meteo.com/v1/search?name=" nm "&count=10&language=en&format=json&countryCode=US")
+            return Go("geo", "https://geocoding-api.open-meteo.com/v1/search?name=" nm "&count=100&language=en&format=json&countryCode=US")
         if !g.ok
             return Fin(false)
         f := WX_FC.Has(ck) ? WX_FC[ck] : ""
@@ -10142,6 +11361,13 @@ WeatherFetch(pl, cb) {
 ; Only the two cities' coordinates leave the PC (geocoded by Open-Meteo, cached in WX_GEO).
 ; Any failure = nothing changes (one line in the log). Cached per city pair for the session.
 ROUTE_CACHE := Map()          ; "FROM|TO" -> {ok, t, mi, mins, pts}
+; The route servers, tried in order. Both public OSRM servers only speak TLS 1.3 over https, which
+; Windows 10's WinHttp can't do (the handshake fails at once), so plain http is the fallback.
+; Only the two towns' coordinates are sent. {pts} = "lon,lat;lon,lat".
+ROUTE_URLS := ["https://router.project-osrm.org/route/v1/driving/{pts}?overview=simplified&geometries=polyline"
+             , "http://router.project-osrm.org/route/v1/driving/{pts}?overview=simplified&geometries=polyline"
+             , "http://routing.openstreetmap.de/routed-car/route/v1/driving/{pts}?overview=simplified&geometries=polyline"]
+ROUTE_PLAIN := false          ; https failed once this session: start at the http servers
 RT_H := 104                   ; route picture height (logical px)
 
 ; Google polyline (precision 5) -> [[lat, lon], ...]
@@ -10170,24 +11396,44 @@ RtDecode(s) {
     return pts
 }
 
-; "CITY, ST" x2 -> cb(res) with {mi, mins, pts}, or cb("") when it failed. Returns the job (job.dead := true cancels), or "".
-RouteFetch(from, to, cb) {
+; Any way a city is typed -> "City, ST" (or "" when it has no US state): "Springfield, IL", "Springfield IL",
+; "SPRINGFIELD,IL 62701", "Springfield, IL, USA", "St. Louis, MO 63101-1234".
+RtCity(s) {
+    s := Trim(RegExReplace(s, "\s+", " "), " ,.")
+    s := RegExReplace(s, "i)[, ]+(USA?|United States)$")
+    s := Trim(RegExReplace(s, "[, ]+\d{5}(-\d{4})?$"), " ,")
+    if !RegExMatch(s, "i)^(.*?[A-Za-z.].*?)[, ]+([A-Za-z]{2})$", &m) || WxStateName(StrUpper(m[2])) = ""
+        return ""
+    return Trim(m[1], " ,") ", " StrUpper(m[2])
+}
+
+; "CITY, ST" x2 -> cb(res) with {ok: true, mi, mins, pts}, or cb({ok: false, why}) when it failed.
+; force = ask again even if it failed a moment ago (the ↻ button). Returns the job (job.dead := true cancels), or "".
+RouteFetch(from, to, cb, force := false) {
     try {
-        c1 := Trim(RegExReplace(from, "\s+", " ")), c2 := Trim(RegExReplace(to, "\s+", " "))
-        if !RegExMatch(c1, "i)^([^,]+),\s*([A-Z]{2})$", &m1) || !RegExMatch(c2, "i)^([^,]+),\s*([A-Z]{2})$", &m2)
+        c1 := RtCity(from), c2 := RtCity(to)
+        if (c1 = "" || c2 = "")
             return ""
+        RegExMatch(c1, "^(.*), ([A-Z]{2})$", &m1), RegExMatch(c2, "^(.*), ([A-Z]{2})$", &m2)
         cks := [StrUpper(c1), StrUpper(c2)], sts := [m1[2], m2[2]], nms := []
         for mm in [m1, m2]
             nms.Push(StrReplace(StrReplace(RegExReplace(mm[1], "[^A-Za-z .'-]", ""), " ", "%20"), "'", "%27"))
         rk := cks[1] "|" cks[2]
+        if force {                                    ; ↻: ask for the route again, re-look-up only cities that failed
+            if ROUTE_CACHE.Has(rk)
+                ROUTE_CACHE.Delete(rk)
+            for fk in cks
+                if (WX_GEO.Has(fk) && !WX_GEO[fk].ok)
+                    WX_GEO.Delete(fk)
+        }
         if ROUTE_CACHE.Has(rk) {
             hit := ROUTE_CACHE[rk]
-            if (hit.ok || A_TickCount - hit.t < 600000) {
-                cb(hit.ok ? hit : "")
+            if (hit.ok || A_TickCount - hit.t < 120000) {  ; a failure is remembered 2 min (↻ skips that)
+                cb(hit.ok ? hit : {ok: false, why: hit.HasProp("why") ? hit.why : "no answer"})
                 return ""
             }
         }
-        job := {t0: A_TickCount, tAll: A_TickCount, req: "", stage: "", dead: false}
+        job := {t0: A_TickCount, tAll: A_TickCount, req: "", stage: "", dead: false, pts: "", ri: 0}
         Next()
         if (job.stage != "done")
             SetTimer(Poll, 200)
@@ -10199,7 +11445,7 @@ RouteFetch(from, to, cb) {
 
     Go(stage, url) {
         job.stage := stage, job.t0 := A_TickCount
-        job.req := WxReq(url)
+        job.req := WxReq(url, 12000)
         if !IsObject(job.req)
             Got(stage, false, "")
     }
@@ -10207,22 +11453,39 @@ RouteFetch(from, to, cb) {
         loop 2 {
             gi := A_Index
             ga := WX_GEO.Has(cks[gi]) ? WX_GEO[cks[gi]] : ""
-            if !(IsObject(ga) && (ga.ok || A_TickCount - ga.t < 600000))
-                return Go("geo" gi, "https://geocoding-api.open-meteo.com/v1/search?name=" nms[gi] "&count=10&language=en&format=json&countryCode=US")
+            ; count=100: a small town shares its name with many places, the right state may be far down the list
+            if !(IsObject(ga) && (ga.ok || A_TickCount - ga.t < 120000))
+                return Go("geo" gi, "https://geocoding-api.open-meteo.com/v1/search?name=" nms[gi] "&count=100&language=en&format=json&countryCode=US")
             if !ga.ok
-                return Fin("", "geocode")
+                return Fin("", "can't find " cks[gi])
         }
         gb := WX_GEO[cks[1]], gc := WX_GEO[cks[2]]
         ; router.project-osrm.org is a public demo server (light use only): if routing stops working, suspect it first
-        Go("route", "https://router.project-osrm.org/route/v1/driving/" gb.lon "," gb.lat ";" gc.lon "," gc.lat "?overview=simplified&geometries=polyline")
+        job.pts := gb.lon "," gb.lat ";" gc.lon "," gc.lat
+        job.ri := ROUTE_PLAIN ? 1 : 0
+        NextRoute()
+    }
+    NextRoute() {                                     ; the next server in ROUTE_URLS, or give up
+        job.ri += 1
+        if (job.ri > ROUTE_URLS.Length)
+            return Fin("", "no route server answered")
+        Go("route", StrReplace(ROUTE_URLS[job.ri], "{pts}", job.pts))
     }
     Got(stage, ok, txt) {
+        global ROUTE_PLAIN
         job.req := ""
         if (SubStr(stage, 1, 3) = "geo") {
             gi2 := SubStr(stage, 4) + 0
             gr := ok ? WxParseGeo(txt, sts[gi2]) : ""
             WX_GEO[cks[gi2]] := IsObject(gr) ? {ok: true, t: A_TickCount, lat: gr.lat, lon: gr.lon} : {ok: false, t: A_TickCount}
-            return IsObject(gr) ? Next() : Fin("", "geocode")
+            return IsObject(gr) ? Next() : Fin("", ok ? "can't find " cks[gi2] : "no answer (city lookup)")
+        }
+        if (!ok || !InStr(txt, '"code":')) {           ; no answer from this server: try the next one
+            if (!ok && job.ri = 1 && !ROUTE_PLAIN) {     ; no connection at all over https (not a busy / error answer)
+                ROUTE_PLAIN := true
+                Log("  call card route: https failed (Windows 10 has no TLS 1.3?), using http")
+            }
+            return NextRoute()
         }
         rres := ""
         if (ok && InStr(txt, '"code":"Ok"') && RegExMatch(txt, '"geometry":"((?:[^"\\]|\\.)*)"', &gm) && RegExMatch(txt, '"duration":([\d.]+),"distance":([\d.]+)', &dm)) {
@@ -10230,17 +11493,19 @@ RouteFetch(from, to, cb) {
             if (rpts.Length >= 2)
                 rres := {ok: true, t: A_TickCount, mi: Round(dm[2] / 1609.344), mins: Round(dm[1] / 60), pts: rpts}
         }
-        Fin(rres, "route")
+        Fin(rres, "no road route")
     }
     Fin(rres, why) {
         SetTimer(Poll, 0)
+        if (job.stage = "done")
+            return
         job.stage := "done"
         if job.dead
             return
-        ROUTE_CACHE[rk] := IsObject(rres) ? rres : {ok: false, t: A_TickCount}
+        ROUTE_CACHE[rk] := IsObject(rres) ? rres : {ok: false, t: A_TickCount, why: why}
         if !IsObject(rres)
-            Log("  call card route: " why " failed (" cks[1] " -> " cks[2] ")")
-        try cb(rres)
+            Log("  call card route failed: " why " (" cks[1] " -> " cks[2] ")")
+        try cb(IsObject(rres) ? rres : {ok: false, why: why})
     }
     Poll() {
         try {
@@ -10248,19 +11513,20 @@ RouteFetch(from, to, cb) {
                 SetTimer(Poll, 0)
                 return
             }
-            if (A_TickCount - job.tAll > 8000)               ; whole chain capped at 8 s
-                return Fin("", "timeout")
-            if (A_TickCount - job.t0 > 5000 || !IsObject(job.req))
+            if (A_TickCount - job.tAll > 25000)              ; whole chain capped at 25 s (slow public servers / work network)
+                return Fin("", "timed out")
+            if (A_TickCount - job.t0 > 12000 || !IsObject(job.req))
                 return Got(job.stage, false, "")
             pd := WxDone(job.req)
             if (pd = 0)
                 return
-            if (pd = 1 && job.req.Status = 200)
+            if (pd = 1 && (job.req.Status = 200 || job.stage = "route"))   ; OSRM answers 400 with "code":"NoRoute": still an answer
                 return Got(job.stage, true, job.req.ResponseText)
             Got(job.stage, false, "")
         } catch as pe {
-            SetTimer(Poll, 0)
             Log("route: " pe.Message)
+            try Fin("", "error")                        ; tell the card, don't stop silently
+            SetTimer(Poll, 0)
         }
     }
 }
@@ -10292,6 +11558,7 @@ RouteBmp(wl, hl, pts, fromTxt, toTxt, sumTxt) {
         GdipShape(gfx, argb(UI_GOLD), wl - pad - 7, 7, 7, 7, "e")
         GdipTxt(tx, toTxt, wl / 2 + 6, 3, wl / 2 - pad - 18, 15, UI_TEXT, 11, true, 2)
         GdipTxt(tx, sumTxt, 0, hl - botB + 2, wl, 16, UI_DIM, 11, true, 1)
+        GdipRefresh(gfx, argb(UI_DIM), wl - pad - 6, hl - botB / 2, 5.5)      ; click the picture = look it up again
         ; the line: project lon by cos(lat), fit with the right aspect, centred
         la0 := 999, la1 := -999
         for p in pts
@@ -10333,9 +11600,109 @@ RouteBmp(wl, hl, pts, fromTxt, toTxt, sumTxt) {
     return GdipFinish(cv, bg)
 }
 
+; A small "↻" (arc + arrow head) centred on cx, cy: drawn, so it doesn't depend on the font.
+GdipRefresh(gfx, argb, cx, cy, r) {
+    pen := 0
+    DllCall("gdiplus\GdipCreatePen1", "UInt", argb, "Float", 1.8, "Int", 2, "Ptr*", &pen)
+    DllCall("gdiplus\GdipSetPenStartCap", "Ptr", pen, "Int", 2)
+    DllCall("gdiplus\GdipDrawArc", "Ptr", gfx, "Ptr", pen, "Float", cx - r, "Float", cy - r, "Float", 2 * r, "Float", 2 * r, "Float", -60, "Float", 300)
+    DllCall("gdiplus\GdipDeletePen", "Ptr", pen)
+    th := 240 * 0.0174533                                          ; arrow head at the arc's end, pointing on (clockwise)
+    ax := cx + r * Cos(th), ay := cy + r * Sin(th)
+    tx := -Sin(th), ty := Cos(th), nx := Cos(th), ny := Sin(th)
+    pts := Buffer(24)
+    NumPut("Float", ax + tx * 3.5, "Float", ay + ty * 3.5
+         , "Float", ax - tx * 1.5 + nx * 3.2, "Float", ay - ty * 1.5 + ny * 3.2
+         , "Float", ax - tx * 1.5 - nx * 3.2, "Float", ay - ty * 1.5 - ny * 3.2, pts)
+    br := 0
+    DllCall("gdiplus\GdipCreateSolidFill", "UInt", argb, "Ptr*", &br)
+    DllCall("gdiplus\GdipFillPolygon", "Ptr", gfx, "Ptr", br, "Ptr", pts, "Int", 3, "Int", 0)
+    DllCall("gdiplus\GdipDeleteBrush", "Ptr", br)
+}
+
+; The route spot while it works or when it failed (wl x hl logical px) as an HBITMAP.
+; mode "load": an outline of the route card with a light travelling along the path (ms = animation clock, msg = "from|to").
+; mode "fail": a warning dot, why it failed, and "click to try again ↻".
+; mode "idle": the same outline, standing still, with what's missing (msg = "from|to|note").
+RouteStateBmp(wl, hl, mode, ms := 0, msg := "") {
+    bg := UI_PANEL
+    cv := GdipCanvas(wl, hl, bg), gfx := cv.gfx
+    tx := {gfx: gfx, ff: 0, sf: []}, err := ""
+    try {
+        DllCall("gdiplus\GdipScaleWorldTransform", "Ptr", gfx, "Float", cv.k, "Float", cv.k, "Int", 0)
+        DllCall("gdiplus\GdipSetTextRenderingHint", "Ptr", gfx, "Int", 4)
+        ff := 0
+        DllCall("gdiplus\GdipCreateFontFamilyFromName", "WStr", "Segoe UI", "Ptr", 0, "Ptr*", &ff)
+        tx.ff := ff
+        Loop 3 {
+            sf := 0
+            DllCall("gdiplus\GdipCreateStringFormat", "Int", 0x1000, "Int", 0, "Ptr*", &sf)
+            DllCall("gdiplus\GdipSetStringFormatAlign", "Ptr", sf, "Int", A_Index - 1)
+            DllCall("gdiplus\GdipSetStringFormatLineAlign", "Ptr", sf, "Int", 1)
+            DllCall("gdiplus\GdipSetStringFormatTrimming", "Ptr", sf, "Int", 3)
+            tx.sf.Push(sf)
+        }
+        argb := (hex, a := 255) => (a << 24) | Integer("0x" hex)
+        if (mode = "fail") {
+            cy := hl / 2 - 8
+            GdipShape(gfx, argb(UI_WARN), 16, cy - 9, 18, 18, "e")
+            GdipTxt(tx, "!", 16, cy - 9, 18, 18, "1A1A1A", 10, true, 1)
+            GdipTxt(tx, "Couldn't get the miles" (msg != "" ? ": " msg : ""), 44, cy - 10, wl - 60, 20, UI_TEXT, 11, true)
+            GdipTxt(tx, "Click here to try again, or use Open map.", 44, cy + 10, wl - 80, 18, UI_DIM, 10)
+            GdipRefresh(gfx, argb(UI_ACCENT), wl - 22, cy + 19, 6.5)
+        } else {
+            ; a quiet outline of the route card: the two town dots, a faint path between them,
+            ; and a brighter stretch that travels along it (same size as the real route: nothing jumps)
+            ft := StrSplit(msg, "|")
+            pad := 12, topB := 20, botB := 20
+            GdipShape(gfx, argb(UI_GOOD), pad, 7, 7, 7, "e")
+            GdipTxt(tx, "Empty: " (ft.Length >= 1 ? ft[1] : ""), pad + 12, 3, wl / 2 - pad - 18, 15, UI_DIM, 11, true)
+            GdipShape(gfx, argb(UI_GOLD), wl - pad - 7, 7, 7, 7, "e")
+            GdipTxt(tx, "Pickup: " (ft.Length >= 2 ? ft[2] : ""), wl / 2 + 6, 3, wl / 2 - pad - 18, 15, UI_DIM, 11, true, 2)
+            x0 := pad + 24, x1 := wl - pad - 24, yb := topB + (hl - topB - botB) * 0.62, arc := (hl - topB - botB) * 0.38
+            np := 48, pts := []
+            Loop np + 1 {
+                t := (A_Index - 1) / np
+                pts.Push([x0 + (x1 - x0) * t, yb - arc * Sin(t * 3.14159)])
+            }
+            Loop np {                                                   ; faint dashed path
+                if Mod(A_Index, 2)
+                    GdipSeg(gfx, argb(UI_DIM, 90), 2, pts[A_Index][1], pts[A_Index][2], pts[A_Index + 1][1], pts[A_Index + 1][2])
+            }
+            per := 1600, head := (mode = "idle") ? -99 : Mod(ms, per) / per * (np + 12)   ; the bright stretch, 12 segments long (none when idle)
+            Loop np {
+                i := A_Index
+                if (i <= head && i > head - 12)
+                    GdipSeg(gfx, argb(UI_ACCENT, Round(80 + 175 * (1 - (head - i) / 12))), 3, pts[i][1], pts[i][2], pts[i + 1][1], pts[i + 1][2])
+            }
+            for dt in [[pts[1], UI_GOOD], [pts[np + 1], UI_GOLD]] {
+                GdipShape(gfx, argb(bg), dt[1][1] - 6.5, dt[1][2] - 6.5, 13, 13, "e")
+                GdipShape(gfx, argb(dt[2]), dt[1][1] - 4.5, dt[1][2] - 4.5, 9, 9, "e")
+            }
+            if (mode = "idle")
+                GdipTxt(tx, ft.Length >= 3 ? ft[3] : "", 0, hl - botB + 2, wl, 16, UI_DIM, 11, true, 1)
+            else {
+                dots := SubStr("...", 1, 1 + Mod(ms // 400, 3))
+                GdipTxt(tx, "Finding the miles" dots, 0, hl - botB + 2, wl, 16, UI_DIM, 11, true, 1)
+            }
+        }
+    } catch as e
+        err := e
+    for sf in tx.sf
+        DllCall("gdiplus\GdipDeleteStringFormat", "Ptr", sf)
+    if tx.ff
+        DllCall("gdiplus\GdipDeleteFontFamily", "Ptr", tx.ff)
+    if err {
+        DllCall("gdiplus\GdipDeleteGraphics", "Ptr", cv.gfx)
+        DllCall("gdiplus\GdipDisposeImage", "Ptr", cv.bmp)
+        throw err
+    }
+    return GdipFinish(cv, bg)
+}
+
 CallCard(d) {
     st := {ok: false, state: d.status, team: d.team, reopen: false, details: false, eta: "", autoEta: "", inAuto: false
-          , autoMi: "", inMi: false, rtKey: "", rtJob: "", rtPic: "", rtOn: false
+          , autoMi: "", inMi: false, rtKey: "", rtJob: "", rtPic: "", rtOn: false, rtMode: "", rtT0: 0, rtLabel: ""
           , origCity: Trim(d.HasProp("emptyCity") ? d.emptyCity : ""), origMiles: Trim(d.HasProp("dhMiles") ? d.dhMiles : "")}
     st.you := SameName(d.driver, d.contact) || (d.team && SameName(d.driver2, d.contact))
     W := 640, X := 24, TW := W - 2 * X, half := (TW - 16) // 2
@@ -10366,14 +11733,14 @@ CallCard(d) {
     ; reminder chips: equipment, services, requirements, notes (only what's there)
     g.SetFont("s9 w600 cFFFFFF", "Segoe UI")
     chipX := X, chipN := 0, longs := []
-    for i, v in [d.equipment, d.services, d.req, d.notes] {
+    for i, v in [d.equipment, d.services, d.req, d.notes, (d.HasOwnProp("temp") && d.temp != "") ? "Temp " d.temp : ""] {
         v := Trim(RegExReplace(v, "\s+", " "))
         if (v = "")
             continue
         if (i = 4 && StrLen(v) > 40)
             v := SubStr(v, 1, 40) "…"
         if (StrLen(v) > 45) {                         ; too long for a chip: its own wrapped line below
-            longs.Push([["", "Services", "Requirements"][i], v])
+            longs.Push([["", "Services", "Requirements", "", ""][i], v])
             continue
         }
         cw := Min(TW, StrLen(v) * 7 + 16)
@@ -10403,14 +11770,15 @@ CallCard(d) {
     g.AddText("x" (X + TW - 160) " y" y " w70 h24 Center +0x200 Background" UI_PANEL, "Copy L#").OnEvent("Click", CopyLNum)
     g.AddText("x" (X + TW - 84) " y" y " w84 h24 Center +0x200 Background" UI_PANEL, "Highway ↗").OnEvent("Click", OpenHighway)
     y += 32
-    bw2 := (TW - 90 - 12) // 2                            ; same x / widths as the driver + phone boxes below
+    bw2 := (TW - 90 - 12) // 2                            ; box width of the driver + phone rows below (carrier phone matches it)
     for j, f in [["cphone", "Carrier phone (who you called)"], ["cemail", "Carrier email"]] {
         cx := X + (j - 1) * (bw2 + 12)
+        cw := (j = 1) ? bw2 : TW - bw2 - 12               ; email runs to the right edge (no empty gap; emails are long)
         g.SetFont("s8 w400 c" UI_DIM, "Segoe UI")
-        g.AddText("x" cx " y" y " w" bw2, f[2])
+        g.AddText("x" cx " y" y " w" cw, f[2])
         v := d.HasProp(f[1]) ? d.%f[1]% : ""
         g.SetFont("s11 w400 c" UI_TEXT, "Segoe UI")
-        e := g.AddEdit("x" cx " y" (y + 16) " w" bw2 " r1 -E0x200 Background" (v = "" ? "" UI_TODO "" : UI_PANEL), v)
+        e := g.AddEdit("x" cx " y" (y + 16) " w" cw " r1 -E0x200 Background" (v = "" ? "" UI_TODO "" : UI_PANEL), v)
         e.OnEvent("Change", Tint)
         edits[f[1]] := e
     }
@@ -10447,7 +11815,7 @@ CallCard(d) {
             milesLbl := fLbl                              ; shows "≈ auto" while the miles are our estimate
         if isDay {                                        ; day buttons: set the date, keep the time
             g.SetFont("s8 w700 c" UI_ACCENT, "Segoe UI")
-            if (f[1] = "emptyTime")                       ; "Now" link: current CT time
+            if (f[1] = "emptyTime")                       ; "Now" link: current time in the pickup's zone
                 g.AddText("x" (cx + 84) " y" ey " w32", "Now").OnEvent("Click", NowClick)
             else                                          ; "Calc ETA": empty time + miles at 50 mph
                 g.AddText("x" (cx + 68) " y" ey " w52", "Calc ETA").OnEvent("Click", CalcEta)
@@ -10514,6 +11882,13 @@ CallCard(d) {
         try WeatherFetch(d.pickup, WxShow.Bind(wxP, dh, "pickup"))
         try WeatherFetch(d.drop, WxShow.Bind(wxD, dh, "delivery"))
     }
+    ; the map spot is always there: a still outline now, filled in when the lookup comes back
+    RouteIdle(CFG["automiles"] = "On" ? "Getting the route..." : "Auto miles is off (Settings) - click to look it up", Trim(edits["emptyCity"].Value))
+    try {                                                ; the card just grew by the map spot: centre it again
+        WinGetPos(, , , &cwh, "ahk_id " dh)
+        FrontScreen(&cl, &ct, &cr, &cb)
+        WinMove(, Max(ct, ct + (cb - ct - cwh) // 2), , , "ahk_id " dh)
+    }
     if (CFG["automiles"] = "On")                         ; auto miles + route line: background, fills in when it arrives
         SetTimer(RouteGo, -300)
     focusEdit := edits["eta"]                            ; first empty box, in call order
@@ -10572,16 +11947,19 @@ CallCard(d) {
             Send("{End}")
             return ShowNote("Now type the time", UI_WARN)
         }
-        box.Value := dt " " Format("{:02}:{:02}", c.mins // 60, Mod(c.mins, 60))
+        zl := ZoneLabel(box.Value)                        ; keep "ET" etc. so the time still means the same zone
+        box.Value := dt " " Format("{:02}:{:02}", c.mins // 60, Mod(c.mins, 60)) (zl != "" ? " " zl : "")
         Tint(box)
         RuleCheck()
     }
-    ; "Now" link: the empty time = the current time (CT) in the card's date format
+    ; "Now" link: the empty time = the current time at the pickup (its zone), in the card's date format
     NowClick(*) {
         box := edits["emptyTime"]
-        box.Value := NowStamp()
+        pz := PickupZone(d)
+        box.Value := NowStamp(pz)
         Tint(box)
         RuleCheck()
+        ShowNote("Now = " pz " time", UI_GOOD)
     }
     ; "Calc ETA": empty time (or now) + miles at 50 mph (+ solo breaks) -> the ETA box
     CalcEta(*) {
@@ -10606,7 +11984,7 @@ CallCard(d) {
     OpenMap(*) {
         from := Trim(edits["emptyCity"].Value)
         if (from = "")
-            return ShowNote("Type the empty city first", UI_WARN)
+            return ShowNote("Type the Empty city first", UI_WARN)
         pu := d.pickup.addr != "" ? d.pickup.addr ", " d.pickup.city : d.pickup.city
         if (pu = "")
             return ShowNote("No pickup city on this load", UI_WARN)
@@ -10702,12 +12080,12 @@ CallCard(d) {
     ; ---- auto miles + route line ----
     ; New empty city: the old route is gone at once, the new one is looked up after you stop typing.
     RouteSoon(*) {
-        if (CFG["automiles"] != "On")
-            return
         if (st.rtJob != "")
             try st.rtJob.dead := true
         st.rtJob := "", st.rtKey := ""
-        RouteShow()
+        if (CFG["automiles"] != "On")                     ; auto miles off: the old route goes, a click looks the new one up
+            return RouteIdle("Click here to look up the route", Trim(edits["emptyCity"].Value))
+        RouteIdle("Waiting for you to finish typing...", Trim(edits["emptyCity"].Value))
         SetTimer(RouteGo, -800)
     }
     ; Marks the miles box as our estimate (italic accent + "≈ auto" on the label) or as yours again.
@@ -10735,79 +12113,174 @@ CallCard(d) {
         st.inMi := false
         RuleCheck()                                       ; the ETA estimate follows the miles
     }
-    RouteGo() {
-        if (CFG["automiles"] != "On" || !WinExist("ahk_id " dh))
+    RouteGo(force := false) {
+        if (!WinExist("ahk_id " dh) || (CFG["automiles"] != "On" && !force))
             return
         try {
             rtFrom := Trim(edits["emptyCity"].Value), rtTo := Trim(d.pickup.city), rtMi := Trim(edits["dhMiles"].Value)
             if (st.rtJob != "")
                 try st.rtJob.dead := true
             st.rtJob := ""
-            if !(rtMi = "" || (st.autoMi != "" && rtMi = st.autoMi))
-                return                                    ; the miles are yours: leave them alone
-            if (rtFrom = "" || rtTo = "")
-                return RouteShow()
-            if SameCity(rtFrom, rtTo) {                   ; already there: 0 miles, no map
-                RouteShow()
+            ; the map is always drawn; miles you typed yourself are never overwritten (RouteArrived)
+            if (rtTo = "")
+                return RouteIdle("No pickup city found in the load", rtFrom, "")
+            if (rtFrom = "")
+                return RouteIdle("Type the Empty city to draw the route", "", rtTo)
+            if SameCity(RtCity(rtFrom) != "" ? RtCity(rtFrom) : rtFrom, RtCity(rtTo) != "" ? RtCity(rtTo) : rtTo) {   ; already there: 0 miles, no map
+                RouteIdle("Same city as the pickup: 0 miles", rtFrom, rtTo)
                 if (rtMi = "") {
                     RouteSetMiles(0)
                     ShowNote("Same city as the pickup: 0 miles", UI_GOOD)
                 }
                 return
             }
-            if !(RegExMatch(rtFrom, "i)^[^,]+,\s*[A-Z]{2}$") && RegExMatch(rtTo, "i)^[^,]+,\s*[A-Z]{2}$"))
-                return RouteShow()
+            guessed := false
+            if (RtCity(rtFrom) = "" && RtCity(rtTo) != "" && RegExMatch(rtFrom, "[A-Za-z]{3}")
+                && !RegExMatch(rtFrom, "i)[, ][A-Z]{2}(\s+\d{5}(-\d{4})?)?\s*$")) {   ; "Taylorville": no state typed
+                rtFrom := Trim(rtFrom, " ,") ", " SubStr(RtCity(rtTo), -2)     ; guess the pickup's state (most deadheads stay close)
+                guessed := true
+            }
+            if (RtCity(rtFrom) = "")
+                return RouteIdle("Add the state to the Empty city, like 'Springfield, IL'", rtFrom, rtTo)
+            if (RtCity(rtTo) = "")
+                return RouteIdle("Can't read the pickup city in the load", rtFrom, rtTo)
+            rtFrom := RtCity(rtFrom), rtTo := RtCity(rtTo)
+            st.rtLabel := rtFrom (guessed ? " (state guessed)" : "") "|" rtTo
             st.rtKey := StrUpper(rtFrom) "|" StrUpper(rtTo)
-            st.rtJob := RouteFetch(rtFrom, rtTo, RouteArrived.Bind(st.rtKey, rtFrom, rtTo))
-        } catch as rtErr
+            rtK := st.rtKey
+            RouteLoading()
+            rtJ := RouteFetch(rtFrom, rtTo, RouteArrived.Bind(rtK, rtFrom (guessed ? " (state guessed)" : ""), rtTo), force)
+            if (st.rtKey = rtK && st.rtMode = "load") {   ; a cached answer may already have come back (and been shown)
+                if IsObject(rtJ)
+                    st.rtJob := rtJ
+                else
+                    RouteIdle("No answer yet - click to try again", rtFrom, rtTo)   ; nothing started and no answer
+            }
+        } catch as rtErr {
             Log("route: " rtErr.Message)
+            RouteIdle("Couldn't draw the route - click to try again")
+        }
+    }
+    ; The still outline with what's missing / what's happening. Never hides the spot.
+    RouteIdle(note, from := "", to := "") {
+        st.rtMode := "idle"
+        SetTimer(RouteAnim, 0)
+        if (to = "")
+            try to := Trim(d.pickup.city)
+        if (!st.HasProp("rtNote") || st.rtNote != note)       ; log each new reason once (typing repeats it)
+            Log("  call card map: " note)
+        st.rtNote := note
+        hb := 0
+        from := StrReplace(from, "|", " "), to := StrReplace(to, "|", " ")
+        try hb := RouteStateBmp(TW, RT_H, "idle", 0, (from != "" ? from : "—") "|" (to != "" ? to : "—") "|" note)
+        if hb
+            RoutePic(hb)
+    }
+    ; ↻ / click on the route spot: look it up again (skips a remembered failure).
+    RouteRetry(*) {
+        if (st.rtMode = "load")
+            return
+        RouteGo(true)
+    }
+    ; The route outline (light moving along the path) plays in the route spot until the answer comes.
+    RouteLoading() {
+        st.rtMode := "load", st.rtT0 := A_TickCount
+        RouteAnim()
+        SetTimer(RouteAnim, 70)
+    }
+    RouteAnim() {
+        Critical                                          ; an answer can't slip in between the check and the picture
+        if (st.rtMode != "load" || !WinExist("ahk_id " dh)) {
+            SetTimer(RouteAnim, 0)
+            return
+        }
+        try {
+            hb := RouteStateBmp(TW, RT_H, "load", A_TickCount - st.rtT0, st.rtLabel)
+            if (st.rtMode != "load") {                    ; the answer came while this frame was drawn: drop it
+                DllCall("DeleteObject", "Ptr", hb)
+                return
+            }
+            RoutePic(hb)
+        } catch as rtErr {
+            SetTimer(RouteAnim, 0)
+            Log("route: " rtErr.Message)
+        }
     }
     ; The answer: fill the miles (as an estimate) and draw the line. Ignored if the card closed,
     ; the city changed again, or you typed your own miles meanwhile.
     RouteArrived(key, rtF, rtT, res) {
         if (key != st.rtKey || !WinExist("ahk_id " dh) || !IsObject(res))
             return
+        st.rtJob := ""
         try {
-            cur2 := Trim(edits["dhMiles"].Value)
-            if !(cur2 = "" || (st.autoMi != "" && cur2 = st.autoMi))
+            if !res.ok {                                  ; say so, with a way to try again
+                st.rtMode := "fail"
+                SetTimer(RouteAnim, 0)
+                RoutePic(RouteStateBmp(TW, RT_H, "fail", 0, res.why (InStr(rtF, "guessed") ? " - add the state to the Empty city" : "")))
                 return
-            RouteSetMiles(res.mi)
+            }
+            cur2 := Trim(edits["dhMiles"].Value)
+            booked := (st.origMiles != "" && cur2 = st.origMiles)   ; the load's booked miles: keep them, just draw the map
+            own := !(cur2 = "" || (st.autoMi != "" && cur2 = st.autoMi) || booked)   ; miles you typed: keep them too
+            if !(booked || own)
+                RouteSetMiles(res.mi)
             RouteShow(res, rtF, rtT)
             Log("  call card route: " res.mi " mi, " res.mins " min")
         } catch as rtErr
             Log("route: " rtErr.Message)
     }
-    ; Shows (or, with no result, hides) the route picture; the rows below move down / up and the card grows / shrinks.
+    ; Shows the route picture (no result: the hide branch below is no longer used, RouteIdle shows the still outline); the rows below move down / up and the card grows / shrinks.
     RouteShow(res := "", rtF := "", rtT := "") {
+        st.rtMode := IsObject(res) ? "route" : ""
+        SetTimer(RouteAnim, 0)
         try {
             if IsObject(res) {
                 sumTxt := "≈ " res.mi " mi  ·  " (res.mins // 60) ":" Format("{:02}", Mod(res.mins, 60))
-                hbm := RouteBmp(TW, RT_H, res.pts, "Empty: " rtF, "Pickup: " rtT, sumTxt)
-                if !hbm
-                    return
-                if !IsObject(st.rtPic) {
-                    RouteShift(true)
-                    st.rtPic := g.AddPicture("x" X " y" routeY " w" TW " h" RT_H, "HBITMAP:" hbm)
-                    st.rtOn := true
-                } else {
-                    if !st.rtOn {
-                        RouteShift(true)
-                        st.rtPic.Visible := true
-                        st.rtOn := true
-                    }
-                    old := 0
-                    try old := SendMessage(0x172, 0, hbm, st.rtPic.Hwnd)      ; STM_SETIMAGE: free the one it hands back
-                    if (old && old != hbm)
-                        DllCall("DeleteObject", "Ptr", old)
-                    cur3 := 0
-                    try cur3 := SendMessage(0x173, 0, 0, st.rtPic.Hwnd)       ; STM_GETIMAGE
-                    if (cur3 != hbm)
-                        DllCall("DeleteObject", "Ptr", hbm)
+                try {
+                    bk := Trim(edits["dhMiles"].Value)
+                    if (st.origMiles != "" && bk = st.origMiles && bk != String(res.mi))
+                        sumTxt .= "  ·  booked " bk " mi"
+                    else if (bk != "" && bk != String(res.mi) && !(st.autoMi != "" && bk = st.autoMi))
+                        sumTxt .= "  ·  yours " bk " mi"
                 }
-            } else if st.rtOn {
+                hb := 0
+                try hb := RouteBmp(TW, RT_H, res.pts, "Empty: " rtF, "Pickup: " rtT, sumTxt)
+                if hb
+                    return RoutePic(hb)
+                return RouteIdle("Couldn't draw the route - click to try again", rtF, rtT)
+            }
+            if st.rtOn {
                 st.rtPic.Visible := false
                 RouteShift(false)
                 st.rtOn := false
+            }
+        } catch as rtErr
+            Log("route: " rtErr.Message)
+    }
+    ; Puts a picture in the route spot (making room for it the first time). Click = RouteRetry.
+    RoutePic(hbm) {
+        if !hbm
+            return
+        try {
+            if !IsObject(st.rtPic) {
+                RouteShift(true)
+                st.rtPic := g.AddPicture("x" X " y" routeY " w" TW " h" RT_H, "HBITMAP:" hbm)
+                st.rtPic.OnEvent("Click", RouteRetry)
+                st.rtOn := true
+            } else {
+                if !st.rtOn {
+                    RouteShift(true)
+                    st.rtPic.Visible := true
+                    st.rtOn := true
+                }
+                old := 0
+                try old := SendMessage(0x172, 0, hbm, st.rtPic.Hwnd)      ; STM_SETIMAGE: free the one it hands back
+                if (old && old != hbm)
+                    DllCall("DeleteObject", "Ptr", old)
+                cur3 := 0
+                try cur3 := SendMessage(0x173, 0, 0, st.rtPic.Hwnd)       ; STM_GETIMAGE
+                if (cur3 != hbm)
+                    DllCall("DeleteObject", "Ptr", hbm)
             }
         } catch as rtErr
             Log("route: " rtErr.Message)
@@ -10878,7 +12351,7 @@ CallCard(d) {
             if (miTxt != "" && IsNumber(miTxt) && miTxt > 3000)  ; e.g. "205" + "700" typed onto it
                 msg := "⚠ " Round(miTxt) " mi to pickup? Check the miles", col := UI_WARN
             else if (!IsObject(tc) || tc.arrTxt = "")
-                msg := "Type the ETA, or the empty time + miles", col := UI_DIM
+                msg := "Type the ETA, or the Empty time + miles", col := UI_DIM
             else {
                 base := "Arrives " tc.arrTxt (isAuto ? "  (estimate)" : "")
                 if (!isAuto && chk.level = "bad") {
@@ -10936,7 +12409,12 @@ CallCard(d) {
     OpenHighway(*) {
         if (d.carrier != "")
             A_Clipboard := d.carrier
-        ; new tab in the same browser Front runs in (Edge), not the default browser
+        ; a Highway tab already open in the browser: switch to it instead of opening one more
+        if BrowserTabSelect("i)\bhighway\b") {
+            ShowNote(d.carrier != "" ? "Carrier name copied - Highway tab is open, paste it into the search" : "Highway tab is open (no carrier name on this load)", d.carrier != "" ? UI_GOOD : UI_WARN)
+            return
+        }
+        ; else a new tab in the same browser Front runs in (Edge), not the default browser
         exe := ""
         try exe := WinGetProcessPath("ahk_id " ((IsSet(EDGE_WIN) && EDGE_WIN && WinExist("ahk_id " EDGE_WIN)) ? EDGE_WIN : WinExist("ahk_exe msedge.exe")))
         if (exe = "" || !RegExMatch(exe, "i)\\(msedge|chrome|firefox|brave)\.exe$"))
@@ -10967,7 +12445,7 @@ CallCard(d) {
             st.%k% := Trim(e.Value)
         st.state := CardState(st.emptyTime, st.emptyCity)   ; Now / time already passed = on site, later or blank = Booked
         if IsNowTxt(st.emptyTime)
-            st.emptyTime := NowStamp()                ; "now" -> the real time, for the note and for Fill
+            st.emptyTime := NowStamp(PickupZone(d))   ; "now" -> the real time at the pickup, for the note and for Fill
         st.phone := NicePhone(st.phone)
         st.cphone := NicePhone(st.cphone)
         if st.HasProp("phone2")
@@ -10994,7 +12472,7 @@ SaveCall(d, c) {
         for f in ["driver", "phone", "driver2", "phone2", "truck", "trailer", "emptyCity", "emptyTime", "eta", "dhMiles", "cphone", "cemail"] {
             v := c.HasProp(f) ? c.%f% : d.HasProp(f) ? d.%f% : ""
             if (f = "emptyTime" && IsNowTxt(v))
-                v := NowStamp()                          ; "now" becomes the real time when saved
+                v := NowStamp(PickupZone(d))             ; "now" becomes the real time (pickup's zone) when saved
             if (d.load != "")
                 IniWrite(v, INI_FILE, "call_" d.load, f)
             IniWrite(v, INI_FILE, "lastcall", f)
@@ -11050,7 +12528,16 @@ PruneCalls() {
 ;     Information = the note.
 ;  The update itself is left for you to check and Save.
 ; =====================================================================
+; Ctrl+Alt+V isn't run through Guarded: if anything breaks, the live card still goes away.
 FillSystem() {
+    try
+        return FillSystemRun()
+    catch as err {
+        try FillProgress(, , true)
+        throw err
+    }
+}
+FillSystemRun() {
     c := Map()
     for f in ["load", "driver", "phone", "driver2", "phone2", "team", "truck", "trailer", "note", "state", "emptyCity", "emptyTime", "equipment"]
         c[f] := IniRead(INI_FILE, "lastcall", f, "")
@@ -11078,6 +12565,9 @@ FillSystem() {
     A_Clipboard := StrReplace(c["note"], "\n", "`r`n")
     Stat("fill")
     FillList().Length := 0                                     ; result card: one [field, ok] per step
+    global FILL_T0
+    FILL_T0 := A_TickCount
+    FillProgress()                                             ; the live card shows up right away
     changed := []
     Log("== fill our system, load " c["load"])
 
@@ -11103,12 +12593,15 @@ FillSystem() {
         if (bad != "")
             return FillStop("Couldn't fill " bad ". Nothing saved.")
         page := WinExist("A")
+        FillProgress(, , true)                                 ; out of the way while you check the page
         ans := MsgBox((IsSet(missed2) ? "Couldn't find the Driver 2 boxes - add driver 2 yourself.`n`n" : "") "Driver info is filled in. Check it on the page.`n`nYes = Save, then fill the update`nNo = stop here (nothing saved)"
             , "Fill our system - load " c["load"], "YesNo Iconi 0x40000")
         try WinActivate("ahk_id " page)
         Sleep(300)
         if (ans != "Yes")
             return FillStop("Stopped before saving. The note is copied.")
+        FILL_T0 := A_TickCount                                 ; your thinking time isn't a slow step
+        FillProgress("Saved - now the update")
         if !UiaClickWait("i)^save$", [50000], "", 1500)
             return FillStop("Filled, but couldn't find SAVE. Press Save yourself.")
         Sleep(700)                                             ; let it save before switching tabs
@@ -11183,7 +12676,7 @@ FillSystem() {
     }
     ; Additional Information is at the bottom of the form (FormCheckFill scrolls to it first)
     FormCheckFill("i)^Additional\s*Information", note, "note", "Additional Information", false, changed)
-    msg :=(empty ? "Driver empty update filled in." : "Update requested filled in.") " Check it and press Save."
+    msg :=(empty ? "Driver Empty update filled in." : "Update requested filled in.") " Check it and press Save."
     lst := ""
     for it in FillList()
         if !it[2]
@@ -11354,8 +12847,11 @@ FormCheckFill(rx, want, kind, label, force, changed) {
     if (Trim(want) = "")
         return true
     types := [50020, 50004, 50003, 50030]
-    if !WaitBox(rx, 3000)                                    ; slow Front: give the box time to show up
+    if !WaitBox(rx, 3000) {                                  ; slow Front: give the box time to show up
         Sleep(400)
+        if FillAbsent(rx, FILL_ANY)                          ; not on this page at all: skip now, no retries
+            return FillDone(label, false, "not found", "skipped")
+    }
     UiaScrollTo(rx, types)
     rd := "unreadable", how := (kind = "equip" ? "picked" : "typed")
     if !force {
@@ -11393,9 +12889,61 @@ FormCheckFill(rx, want, kind, label, force, changed) {
 }
 ; One step of the result card + the log (field name only, never the value).
 FillDone(label, ok, rd, how) {
+    global FILL_T0
     FillList().Push([label, ok])
-    Log("fill step: " label " | read " rd " | " how " | " (ok ? "ok" : "FAIL"))
+    ms := FILL_T0 ? A_TickCount - FILL_T0 : 0
+    FILL_T0 := A_TickCount
+    Log("fill step: " label " | read " rd " | " how " | " (ok ? "ok" : "FAIL") " | " ms " ms")
+    FillProgress(label, ok)
     return ok
+}
+; True when nothing on the page matches rx (on screen or off): the box isn't on this page.
+; Asks twice, 300 ms apart, and only on a real window: a UIA hiccup must not look like "not there".
+FILL_ANY := [50020, 50026, 50025, 50004, 50003, 50030]       ; every label / box type the fill code accepts
+FillAbsent(rx, types) {
+    Loop 2 {
+        if (A_Index = 2)
+            Sleep(300)
+        if !WinExist("A")
+            return false
+        offEl := 0, bot := 0
+        st := 1
+        try st := UiaLocate(rx, types, &offEl, &bot)
+        if (st = 2 && offEl)
+            ObjRelease(offEl)
+        if (st != 0)
+            return false
+    }
+    return true
+}
+; The live "Filling..." card: the step just done (✓ / ✖) and how many so far. No focus steal, click-through.
+FILL_T0 := 0, FILL_PG := ""
+FillProgress(label := "", ok := true, close := false) {
+    global FILL_PG
+    if close {
+        try FILL_PG.Destroy()
+        FILL_PG := ""
+        return
+    }
+    try {
+        if !IsObject(FILL_PG) {
+            W := 300, H := 46
+            g := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000000 +E0x20")
+            g.BackColor := UI_BG
+            g.MarginX := 0, g.MarginY := 0
+            g.AddText("x0 y0 w4 h" H " Background" UI_ACCENT)
+            g.SetFont("s9 w700 c" UI_TEXT, "Segoe UI")
+            g.AddText("x14 y5 w" (W - 22) " h18 +0x80 vT", "Filling our system...   (" StrReplace(KeyText(BINDS.Has("stop") ? BINDS["stop"] : BINDS_DEF["stop"][1]), "  ", "+") " stops)")
+            g.SetFont("s9 w400 c" UI_DIM, "Segoe UI")
+            g.AddText("x14 y24 w" (W - 22) " h18 +0x80 +0xC vS", "starting")
+            FrontScreen(&l, &t, &r, &b, true)
+            sw := Round(W * A_ScreenDPI / 96)
+            g.Show("NA x" (r - sw - Round(16 * A_ScreenDPI / 96)) " y" (t + Round(16 * A_ScreenDPI / 96)) " w" W " h" H)
+            FILL_PG := g
+        }
+        if (label != "")
+            FILL_PG["S"].Value := (ok ? "✓ " : "✖ ") label "   ·   " FillList().Length " done"
+    }
 }
 FillList() {
     static a := []
@@ -11440,8 +12988,13 @@ FormNorm(s, kind) {
 ; -1 = couldn't open / pick it at all.
 FillDrop(labelRx, pickRx, label, typeTxt := "") {
     OPT := [50007, 50011, 50020, 50000, 50026]               ; list item / menu item / text / button / group
-    if !WaitLabel(labelRx, 3000)
+    if !WaitLabel(labelRx, 3000) {
         Sleep(400)
+        if FillAbsent(labelRx, FILL_ANY) {                   ; no such dropdown on this page: skip now
+            FillDone(label, false, "not found", "skipped")
+            return -1
+        }
+    }
     UiaScrollTo(labelRx, [50020])
     rd := "unreadable", how := "picked", ok := false, did := false
     cur := FormReadValue(labelRx)
@@ -11491,8 +13044,11 @@ FillCity(rx, city, label) {
     if (cityPart = "")
         return true
     types := [50020, 50004, 50003, 50030]
-    if !WaitBox(rx, 3000)
+    if !WaitBox(rx, 3000) {
         Sleep(400)
+        if FillAbsent(rx, FILL_ANY)
+            return FillDone(label, false, "not found", "skipped")
+    }
     UiaScrollTo(rx, types)
     rd := "unreadable", how := "typed", ok := false
     cur := FormReadValue(rx)
@@ -11548,11 +13104,15 @@ FillCheck(rx, label, scroll := false) {
     } else if (tk != 1) {
         how := "retried"
         Sleep(700)
-        if scroll
-            UiaScrollTo(rx, [50002, 50013, 50020])
-        tk := UiaTick(rx, 2500)
+        if (!tk && FillAbsent(rx, [50002, 50013, 50020, 50026, 50025]))
+            how := "skipped"                                 ; still no such checkbox anywhere: skip, no 2nd try
+        else {
+            if scroll
+                UiaScrollTo(rx, [50002, 50013, 50020])
+            tk := UiaTick(rx, 2500)
+        }
     }
-    FillDone(tk = 2 ? label " (check it is ticked)" : label, tk = 1, tk = 2 ? "unreadable" : "read-ok", how)
+    FillDone(tk = 2 ? label " (check it is ticked)" : label, tk = 1, tk = 2 ? "unreadable" : (how = "skipped" ? "not found" : "read-ok"), how)
     return tk
 }
 
@@ -11566,6 +13126,7 @@ FillCardClose(*) {
     }
 }
 FillCard(msg := "") {
+    FillProgress(, , true)                                     ; the live card makes way for the result
     static hk := false
     FillCardClose()
     items := FillList()
@@ -11757,38 +13318,19 @@ UiaLocate(rx, types, &offEl, &bot) {
             uia := ComObject("{ff48dba4-60ef-4201-aa87-54103eef594e}", "{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}")
         ComCall(6, uia, "ptr", WinExist("A"), "ptr*", &root)
         for typ in types {
-            v := Buffer(24, 0), n := 0
-            NumPut("ushort", 3, v, 0), NumPut("int", typ, v, 8)
-            ComCall(23, uia, "int", 30003, "ptr", v, "ptr*", &cond)
-            ComCall(6, root, "int", 4, "ptr", cond, "ptr*", &arr)
-            ComCall(3, arr, "int*", &n)
-            Loop Min(n, 800) {
-                e := 0, b := 0, nm := "", off := 0, keep := false
-                ComCall(4, arr, "int", A_Index - 1, "ptr*", &e)
-                try {
-                    ComCall(23, e, "ptr*", &b)
-                    nm := b ? Trim(StrGet(b), " `t*") : ""
-                    if b
-                        DllCall("OleAut32\SysFreeString", "ptr", b)
-                    ComCall(38, e, "int*", &off)             ; IsOffscreen
-                }
-                if (nm != "" && RegExMatch(nm, rx)) {
-                    if !off {
-                        if !vis {
-                            r := Buffer(16, 0)
-                            try ComCall(43, e, "ptr", r)
-                            bot := NumGet(r, 12, "Int")
-                        }
+            for it in UiaFind(uia, root, typ, 3000) {
+                keep := false
+                if (it.name != "" && RegExMatch(it.name, rx)) {
+                    if !it.off {
+                        if !vis
+                            bot := it.b
                         vis := true
                     } else if !offEl
-                        offEl := e, keep := true
+                        offEl := it.el, keep := true
                 }
                 if !keep
-                    ObjRelease(e)
-                e := 0
+                    ObjRelease(it.el)
             }
-            ObjRelease(arr), ObjRelease(cond)
-            arr := 0, cond := 0
             if vis
                 break
         }
@@ -11878,7 +13420,7 @@ DeadheadCheck(milesTxt, emptyTxt, etaTxt, team := false) {
     if (mi + 0 = 0)
         needTxt := "0 mi (same city) = 0 min"
     if (e.mins < 0)
-        return {level: "", text: needTxt " · type the empty time to check the ETA", eta: ""}
+        return {level: "", text: needTxt " · type the Empty time to check the ETA", eta: ""}
     t := CardTime(etaTxt)
     if (t.mins < 0) {                                      ; no ETA yet: suggest one
         s := SuggestEta(e.mins, need)
@@ -11891,10 +13433,10 @@ DeadheadCheck(milesTxt, emptyTxt, etaTxt, team := false) {
     if (have < 0 && t.date = "")                           ; ETA without a date, earlier on the clock: next day
         have += 1440
     if (have < need - DH_SLACK)
-        return {level: "bad", text: "✗ Doesn't add up: " needTxt " needed, only " HrsMin(Max(0, have)) " from empty to ETA - check it", eta: ""}
+        return {level: "bad", text: "✗ Doesn't add up: " needTxt " needed, only " HrsMin(Max(0, have)) " from Empty to ETA - check it", eta: ""}
     if (have > need + DH_LONG)
         return {level: "warn", text: "⚠ " needTxt " needed, but " HrsMin(have) " to the ETA - ask why", eta: ""}
-    return {level: "ok", text: "✓ Matches: " needTxt ", " HrsMin(have) " from empty to ETA", eta: ""}
+    return {level: "ok", text: "✓ Matches: " needTxt ", " HrsMin(have) " from Empty to ETA", eta: ""}
 }
 
 ; ---------- Trip check (call card): pickup window + delivery appointment ----------
@@ -11905,7 +13447,7 @@ LOAD_MINS := 120        ; at the pickup this long before rolling (loading)
 HOS_DRIVE := 11         ; solo driver: hours of driving...
 HOS_BREAK := 10         ; ...then a break this long. Team loads drive straight through.
 
-ZoneLabel(txt) => RegExMatch(txt, "i)\b([ECMP])[SD]?T\b", &m) ? StrUpper(m[1]) "T" : ""
+ZoneLabel(txt) => RegExMatch(txt, "i)\b([ECMP])[SD]?T\b", &m) ? StrUpper(m[1]) "T" : RegExMatch(txt, "\bAZ\b") ? "AZ" : ""   ; AZ = Arizona time (no DST), from NowStamp
 LocalToUtc(date, mins, z) => DateAdd(DateAdd(date, mins, "Minutes"), -ZoneOffset(z), "Minutes")
 
 ; "13:00" / "Dec 1 13:00" (date only when it isn't refDate) for a UTC time, in zone z
@@ -11998,7 +13540,7 @@ TripCheck(d, emptyCity, emptyTxt, etaTxt, dhTxt, team) {
         }
     }
     if (arr = "") {
-        res.pu := "Pickup window: type the ETA (or the empty time + miles) to check it"
+        res.pu := "Pickup window: type the ETA (or the Empty time + miles) to check it"
         return res
     }
     arrTxt := DayFmt(arr, pu.zone) " " pu.zone             ; (where it came from is said once, in the card)
@@ -12073,9 +13615,19 @@ CardState(emptyTxt, emptyCity) {
     return DateDiff(day Format("{:02}{:02}00", e.mins // 60, Mod(e.mins, 60)), nw, "Minutes") <= 0 ? "on site" : "empty"
 }
 
-; The current time, CT, in the card's date format: "12/03/2026 14:35"
-; The " CT" label keeps it unambiguous: every reader (CardState, TripCheck, Fill) sees CT, not the empty city's zone.
-NowStamp() => FormatTime(ZoneNow("CT"), "MM/dd/yyyy HH:mm") " CT"
+; The current time in zone z (the call card passes the pickup's zone), card date format: "12/03/2026 15:35 ET"
+; The zone label keeps it unambiguous: CardState and TripCheck read the label; Fill (EmptyWhen) turns it into CT as before.
+NowStamp(z := "CT") => FormatTime(ZoneNow(z), "MM/dd/yyyy HH:mm") " " z
+
+; The pickup's time zone for a load (appointment label, else the city's state), CT when unknown.
+PickupZone(d) {
+    z := ""
+    try {
+        info := ApptInfo(d.pickup.when, d.pickup.city)
+        z := IsObject(info) ? info.zone : PlaceZone(d.pickup.city)
+    }
+    return z != "" ? z : "CT"
+}
 
 ; "Nov 23 08:00", "11/23/26 0800", "8:00 PM" -> {date: "yyyyMMdd" or "", mins: minutes or -1}
 CardTime(txt) {
@@ -12130,13 +13682,22 @@ EmptyWhen(txt) {
     now := ZoneNow("CT"), d := FormatTime(now, "MM/dd/yyyy"), t := FormatTime(now, "HH:mm")
     if IsNowTxt(txt)                                     ; "now": today, current time (CT)
         return {date: d, time: t}
+    hasT := false
     if RegExMatch(txt, "(?<![/\d])\b(\d{1,2}):?(\d{2})\b(?!\s*/)", &m) && m[1] < 24 && m[2] < 60
-        t := Format("{:02}:{:02}", m[1], m[2])
+        t := Format("{:02}:{:02}", m[1], m[2]), hasT := true
     mons := Map("jan", 1, "feb", 2, "mar", 3, "apr", 4, "may", 5, "jun", 6, "jul", 7, "aug", 8, "sep", 9, "oct", 10, "nov", 11, "dec", 12)
     if RegExMatch(txt, "\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?", &m)
         d := Format("{:02}/{:02}/{}", m[1], m[2], m[3] != "" ? (StrLen(m[3]) = 2 ? "20" m[3] : m[3]) : SubStr(now, 1, 4))
     else if RegExMatch(txt, "i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})\b", &m)
         d := Format("{:02}/{:02}/{}", mons[StrLower(m[1])], m[2], SubStr(now, 1, 4))
+    zl := ZoneLabel(txt)                                 ; "15:35 ET" (Now at an ET pickup) -> 14:35 CT, what Fill always typed
+    if (hasT && zl != "" && zl != "CT") {
+        try {
+            dp := StrSplit(d, "/"), tp := StrSplit(t, ":")
+            ct := DateAdd(LocalToUtc(dp[3] dp[1] dp[2], tp[1] * 60 + tp[2], zl), ZoneOffset("CT"), "Minutes")
+            d := FormatTime(ct, "MM/dd/yyyy"), t := FormatTime(ct, "HH:mm")
+        }
+    }
     return {date: d, time: t}
 }
 
@@ -12268,37 +13829,148 @@ TypeUnder(labelRx, text) {
     return false
 }
 
+; ALL descendants of one type (visible and offscreen): [{el, name, off, l, t, r, b}].
+; Name, IsOffscreen and BoundingRectangle come from one cached FindAllBuildCache call (fast);
+; falls back to FindAll + per-element reads if the cache isn't available. Caller releases every el.
+UiaFind(uia, root, typ, cap := 3000) {
+    out := []
+    v := Buffer(24, 0), cond := 0, cr := 0, arr := 0, n := 0, cached := false
+    NumPut("ushort", 3, v, 0), NumPut("int", typ, v, 8)
+    ComCall(23, uia, "int", 30003, "ptr", v, "ptr*", &cond)
+    try {
+        ComCall(20, uia, "ptr*", &cr)                            ; CreateCacheRequest
+        for id in [30005, 30022, 30001]                          ; Name, IsOffscreen, BoundingRectangle
+            ComCall(3, cr, "int", id)
+        tc := 0                                                  ; raw view like plain FindAll (default filter skips non-control text)
+        ComCall(21, uia, "ptr*", &tc)                            ; CreateTrueCondition
+        try ComCall(9, cr, "ptr", tc)                            ; put_TreeFilter
+        ObjRelease(tc)
+        ComCall(8, root, "int", 4, "ptr", cond, "ptr", cr, "ptr*", &arr)   ; FindAllBuildCache
+        cached := true
+    } catch {
+        if arr
+            ObjRelease(arr)
+        arr := 0
+    }
+    if cr
+        ObjRelease(cr)
+    try {
+        if !arr
+            ComCall(6, root, "int", 4, "ptr", cond, "ptr*", &arr)
+        ComCall(3, arr, "int*", &n)
+        Loop Min(n, cap) {
+            e := 0, bs := 0, nm := "", off := 0
+            rc := Buffer(16, 0)
+            ComCall(4, arr, "int", A_Index - 1, "ptr*", &e)
+            if cached {
+                try {
+                    ComCall(55, e, "ptr*", &bs)                  ; CachedName
+                    nm := bs ? Trim(StrGet(bs), " `t*") : ""
+                    if bs
+                        DllCall("OleAut32\SysFreeString", "ptr", bs)
+                    ComCall(70, e, "int*", &off)                 ; CachedIsOffscreen
+                    ComCall(75, e, "ptr", rc)                    ; CachedBoundingRectangle
+                } catch {
+                    if (A_Index = 1)
+                        cached := false
+                    bs := 0, nm := "", off := 0, rc := Buffer(16, 0)
+                }
+            }
+            if !cached {
+                try {
+                    ComCall(23, e, "ptr*", &bs)
+                    nm := bs ? Trim(StrGet(bs), " `t*") : ""
+                    if bs
+                        DllCall("OleAut32\SysFreeString", "ptr", bs)
+                    ComCall(38, e, "int*", &off)
+                }
+                try ComCall(43, e, "ptr", rc)
+            }
+            out.Push({el: e, name: nm, off: off, l: NumGet(rc, 0, "Int"), t: NumGet(rc, 4, "Int"), r: NumGet(rc, 8, "Int"), b: NumGet(rc, 12, "Int")})
+        }
+    } catch {
+    }
+    if arr
+        ObjRelease(arr)
+    if cond
+        ObjRelease(cond)
+    return out
+}
+
+; Finds a browser tab (Edge / Chrome / Brave, any window) whose title matches rx and brings it to the front.
+; Returns true when it found and selected one. Nothing is typed or clicked in the page.
+BrowserTabSelect(rx) {
+    static uia := 0
+    try {
+        if !uia
+            uia := ComObject("{ff48dba4-60ef-4201-aa87-54103eef594e}", "{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}")
+        for exe in ["msedge.exe", "chrome.exe", "brave.exe"] {
+            for hw in WinGetList("ahk_exe " exe) {
+                if !(WinGetStyle("ahk_id " hw) & 0x10000000) || WinGetTitle("ahk_id " hw) = ""   ; visible top windows only
+                    continue
+                root := 0
+                try ComCall(6, uia, "ptr", hw, "ptr*", &root)
+                if !root
+                    continue
+                hit := 0
+                WinGetPos(, &wy, , , "ahk_id " hw)
+                strip := wy + Round(110 * A_ScreenDPI / 96)       ; the browser's own tab strip sits at the top of the window
+                for tb in UiaFind(uia, root, 50018, 60) {         ; Tab controls: only the one up in the tab strip, not tabs inside web pages
+                    if (!hit && ((tb.t < strip && tb.b > wy) || WinGetMinMax("ahk_id " hw) = -1)) {   ; minimized: no position to check
+                        for it in UiaFind(uia, tb.el, 50019, 400) {   ; its TabItems
+                            if (!hit && it.name != "" && RegExMatch(it.name, rx))
+                                hit := it.el
+                            else
+                                ObjRelease(it.el)
+                        }
+                    }
+                    ObjRelease(tb.el)
+                }
+                ObjRelease(root)
+                if !hit
+                    continue
+                ok := false
+                try {
+                    if (WinGetMinMax("ahk_id " hw) = -1)
+                        WinRestore("ahk_id " hw)
+                    WinActivate("ahk_id " hw)
+                    pat := 0
+                    ComCall(16, hit, "int", 10010, "ptr*", &pat)  ; SelectionItem pattern
+                    if pat {
+                        try {
+                            ComCall(3, pat)                       ; Select
+                            ok := true
+                        }
+                        ObjRelease(pat)
+                    }
+                }
+                ObjRelease(hit)
+                if ok {
+                    Log("highway: switched to the open tab")
+                    return true
+                }
+            }
+        }
+    } catch as e
+        Log("tab select: " e.Message)
+    return false
+}
+
 ; Visible elements of one type: [{el, name, l, t, r, b}]
 UiaList(uia, root, typ) {
     out := []
-    v := Buffer(24, 0), cond := 0, arr := 0, n := 0
-    NumPut("ushort", 3, v, 0), NumPut("int", typ, v, 8)
-    ComCall(23, uia, "int", 30003, "ptr", v, "ptr*", &cond)
-    ComCall(6, root, "int", 4, "ptr", cond, "ptr*", &arr)
-    ComCall(3, arr, "int*", &n)
-    Loop Min(n, 800) {
-        e := 0, bs := 0, nm := "", off := 0
-        ComCall(4, arr, "int", A_Index - 1, "ptr*", &e)
-        try {
-            ComCall(23, e, "ptr*", &bs)
-            nm := bs ? Trim(StrGet(bs), " `t*") : ""
-            if bs
-                DllCall("OleAut32\SysFreeString", "ptr", bs)
-            ComCall(38, e, "int*", &off)
-        }
-        rc := Buffer(16, 0)
-        try ComCall(43, e, "ptr", rc)
-        if off || NumGet(rc, 8, "Int") <= NumGet(rc, 0, "Int") {
-            ObjRelease(e)
+    for it in UiaFind(uia, root, typ, 3000) {
+        if (it.off || it.r <= it.l) {
+            ObjRelease(it.el)
             continue
         }
-        out.Push({el: e, name: nm, l: NumGet(rc, 0, "Int"), t: NumGet(rc, 4, "Int"), r: NumGet(rc, 8, "Int"), b: NumGet(rc, 12, "Int")})
+        out.Push(it)
     }
-    ObjRelease(arr), ObjRelease(cond)
     return out
 }
 
 FillStop(msg) {
+    FillProgress(, , true)
     Log("fill: " msg)
     try TrayTip(msg, "Fill our system", "Iconw Mute")
     if FillList().Length
@@ -12318,27 +13990,12 @@ UiaClick(rx, types, where := "") {
         ComCall(6, uia, "ptr", WinExist("A"), "ptr*", &root)
         hit := 0
         for typ in types {
-            v := Buffer(24, 0), cond := 0, arr := 0, n := 0
-            NumPut("ushort", 3, v, 0), NumPut("int", typ, v, 8)
-            ComCall(23, uia, "int", 30003, "ptr", v, "ptr*", &cond)
-            ComCall(6, root, "int", 4, "ptr", cond, "ptr*", &arr)
-            ComCall(3, arr, "int*", &n)
-            Loop Min(n, 600) {
-                e := 0, b := 0, nm := "", off := 0
-                ComCall(4, arr, "int", A_Index - 1, "ptr*", &e)
-                try {
-                    ComCall(23, e, "ptr*", &b)
-                    nm := b ? Trim(StrGet(b), " `t*") : ""   ; "Contact Method *" -> "Contact Method"
-                    if b
-                        DllCall("OleAut32\SysFreeString", "ptr", b)
-                    ComCall(38, e, "int*", &off)                ; IsOffscreen
-                }
-                if (!hit && !off && nm != "" && RegExMatch(nm, rx))
-                    hit := e
+            for it in UiaFind(uia, root, typ, 3000) {            ; names are trimmed: "Contact Method *" -> "Contact Method"
+                if (!hit && !it.off && it.name != "" && RegExMatch(it.name, rx))
+                    hit := it.el
                 else
-                    ObjRelease(e)
+                    ObjRelease(it.el)
             }
-            ObjRelease(arr), ObjRelease(cond)
             if hit
                 break
         }
@@ -12391,27 +14048,13 @@ UiaTick(rx, ms := 2500) {
                     uia := ComObject("{ff48dba4-60ef-4201-aa87-54103eef594e}", "{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}")
                 root := 0
                 ComCall(6, uia, "ptr", WinExist("A"), "ptr*", &root)
-                v := Buffer(24, 0), cond := 0, arr := 0, n := 0
-                NumPut("ushort", 3, v, 0), NumPut("int", typ, v, 8)
-                ComCall(23, uia, "int", 30003, "ptr", v, "ptr*", &cond)
-                ComCall(6, root, "int", 4, "ptr", cond, "ptr*", &arr)
-                ComCall(3, arr, "int*", &n)
-                Loop Min(n, 600) {
-                    e := 0, b := 0, nm := "", off := 0
-                    ComCall(4, arr, "int", A_Index - 1, "ptr*", &e)
-                    try {
-                        ComCall(23, e, "ptr*", &b)
-                        nm := b ? Trim(StrGet(b), " `t*") : ""
-                        if b
-                            DllCall("OleAut32\SysFreeString", "ptr", b)
-                        ComCall(38, e, "int*", &off)             ; IsOffscreen
-                    }
-                    if (!hit && !off && nm != "" && RegExMatch(nm, rx))
-                        hit := e
+                for it in UiaFind(uia, root, typ, 3000) {
+                    if (!hit && !it.off && it.name != "" && RegExMatch(it.name, rx))
+                        hit := it.el
                     else
-                        ObjRelease(e)
+                        ObjRelease(it.el)
                 }
-                ObjRelease(arr), ObjRelease(cond), ObjRelease(root)
+                ObjRelease(root)
             }
             if !hit
                 continue
@@ -12464,26 +14107,12 @@ UiaReadTick(rx, ms := 1500) {
                     uia := ComObject("{ff48dba4-60ef-4201-aa87-54103eef594e}", "{30cbe57d-d9d0-452a-ab13-7ac5ac4825ee}")
                 root := 0
                 ComCall(6, uia, "ptr", WinExist("A"), "ptr*", &root)
-                v := Buffer(24, 0), cond := 0, arr := 0, n := 0
-                NumPut("ushort", 3, v, 0), NumPut("int", typ, v, 8)
-                ComCall(23, uia, "int", 30003, "ptr", v, "ptr*", &cond)
-                ComCall(6, root, "int", 4, "ptr", cond, "ptr*", &arr)
-                ComCall(3, arr, "int*", &n)
-                Loop Min(n, 600) {
-                    e := 0, b := 0, nm := "", off := 0
-                    ComCall(4, arr, "int", A_Index - 1, "ptr*", &e)
-                    try {
-                        ComCall(23, e, "ptr*", &b)
-                        nm := b ? Trim(StrGet(b), " `t*") : ""
-                        if b
-                            DllCall("OleAut32\SysFreeString", "ptr", b)
-                        ComCall(38, e, "int*", &off)             ; IsOffscreen
-                    }
-                    if (!found && !off && nm != "" && RegExMatch(nm, rx))
-                        found := true, res := UiaToggleState(e)
-                    ObjRelease(e)
+                for it in UiaFind(uia, root, typ, 3000) {
+                    if (!found && !it.off && it.name != "" && RegExMatch(it.name, rx))
+                        found := true, res := UiaToggleState(it.el)
+                    ObjRelease(it.el)
                 }
-                ObjRelease(arr), ObjRelease(cond), ObjRelease(root)
+                ObjRelease(root)
             }
             if found
                 return res
@@ -13724,6 +15353,104 @@ Rounded(hwnd) {
     try DllCall("dwmapi\DwmSetWindowAttribute", "Ptr", hwnd, "UInt", 20, "Int*", 1, "UInt", 4)
 }
 
+; Rounded corners for a button-like control, drawn the same way as the tiles (a smooth GDI+ picture
+; behind the text, corners in the window colour, so the glass theme sees through them too).
+; r = corner radius at 100%. side "left" / "right": only that side round (two halves of one chip, like the clocks).
+; The text control turns see-through; ColSet / FadeTo then repaint the picture instead (RndColor).
+; (A window region was tried first: the glass theme's PrintWindow capture ignored it - square corners on screen.)
+RND := Map()                                           ; text hwnd -> {ctl, pic, w, h, r, side}
+RoundCtl(ctl, r := 8, side := "both", col := "", corner := "") {
+    global RND
+    try {
+        ctl.GetPos(&x, &y, &w, &h)                     ; Gui units (the picture is added with the same numbers)
+        if (w < 4 || h < 4)
+            return
+        if (col = "")
+            col := MNU.colNow.Has(ctl.Hwnd) ? MNU.colNow[ctl.Hwnd] : UI_PANEL
+        keepCorner := (corner != "")                   ; a button on something coloured (the page track): its corners stay that colour
+        if (corner = "")
+            corner := UI_BG                            ; (a party build turns them night later: RndCorners in MenuPartyOn)
+        pic := ctl.Gui.AddPicture("x" x " y" y " w" w " h" h (ctl.Visible ? "" : " Hidden"), "HBITMAP:" RoundBmp(w, h, col, r, side, corner))
+        ; z-order: the picture just above the text = as if it was added first (the tiles work the same way)
+        DllCall("SetWindowPos", "Ptr", ctl.Hwnd, "Ptr", pic.Hwnd, "Int", 0, "Int", 0, "Int", 0, "Int", 0, "UInt", 0x13)
+        ctl.Opt("+BackgroundTrans")
+        RND[ctl.Hwnd] := {ctl: ctl, pic: pic, w: w, h: h, r: r, side: side, col: col, corner: corner, keep: keepCorner}
+        if MNU.hov.Has(ctl.Hwnd)                       ; hovering the picture edge counts as the button
+            MNU.hov[pic.Hwnd] := MNU.hov[ctl.Hwnd]
+    }
+}
+; New fill colour for a rounded button (hover / selected).
+RndColor(hwnd, col, corner := "") {
+    try {
+        o := RND[hwnd]
+        if (corner = "")
+            corner := o.corner
+        if (o.col != col || o.corner != corner) {
+            o.col := col, o.corner := corner
+            o.pic.Value := "HBITMAP:" RoundBmp(o.w, o.h, col, o.r, o.side, corner)
+        }
+        o.ctl.Redraw()                                 ; always: see-through text must repaint over its picture
+    }
+}
+; The party's night sky: the rounded buttons' corners follow the window colour.
+RndCorners(corner) {
+    for hw, o in RND
+        if !o.keep
+            RndColor(hw, o.col, corner)
+}
+; Pictures follow their buttons when a tab shows / hides them.
+RndSync() {
+    for hw, o in RND
+        try if (o.pic.Visible != o.ctl.Visible)
+            o.pic.Visible := o.ctl.Visible
+}
+; Rounded rectangle bitmap (like TileBg), fill col, corners UI_BG; side "left" / "right" = only that side round.
+RoundBmp(wLog, hLog, col, rr := 8, side := "both", corner := "") {
+    if (corner = "")
+        corner := UI_BG
+    cv := GdipCanvas(wLog, hLog, corner), k := cv.k, w := cv.w, h := cv.h, gfx := cv.gfx
+    d := 2 * Min(rr * k, w / 2, h / 2), path := 0, br := 0
+    x0 := side = "right" ? -d : 0, x1 := side = "left" ? w + d : w     ; the square side runs past the edge
+    DllCall("gdiplus\GdipSetSmoothingMode", "Ptr", gfx, "Int", 4)
+    DllCall("gdiplus\GdipCreatePath", "Int", 0, "Ptr*", &path)
+    DllCall("gdiplus\GdipAddPathArc", "Ptr", path, "Float", x0, "Float", 0, "Float", d, "Float", d, "Float", 180, "Float", 90)
+    DllCall("gdiplus\GdipAddPathArc", "Ptr", path, "Float", x1 - d - 1, "Float", 0, "Float", d, "Float", d, "Float", 270, "Float", 90)
+    DllCall("gdiplus\GdipAddPathArc", "Ptr", path, "Float", x1 - d - 1, "Float", h - d - 1, "Float", d, "Float", d, "Float", 0, "Float", 90)
+    DllCall("gdiplus\GdipAddPathArc", "Ptr", path, "Float", x0, "Float", h - d - 1, "Float", d, "Float", d, "Float", 90, "Float", 90)
+    DllCall("gdiplus\GdipClosePathFigure", "Ptr", path)
+    DllCall("gdiplus\GdipCreateSolidFill", "UInt", 0xFF000000 | Integer("0x" col), "Ptr*", &br)
+    DllCall("gdiplus\GdipFillPath", "Ptr", gfx, "Ptr", br, "Ptr", path)
+    DllCall("gdiplus\GdipDeleteBrush", "Ptr", br)
+    DllCall("gdiplus\GdipDeletePath", "Ptr", path)
+    return GdipFinish(cv, corner)
+}
+
+; Width of a text in 100%-scale pixels (Gui units), measured with the real font. Cached.
+TextW(txt, pt := 9, weight := 600, face := "Segoe UI") {
+    static cache := Map()
+    key := pt "|" weight "|" face "|" txt
+    if cache.Has(key)
+        return cache[key]
+    w := StrLen(txt) * 7
+    hdc := 0, hf := 0
+    try {
+        hdc := DllCall("GetDC", "Ptr", 0, "Ptr")
+        hf := DllCall("CreateFontW", "Int", -Round(pt * 96 / 72), "Int", 0, "Int", 0, "Int", 0, "Int", weight
+            , "UInt", 0, "UInt", 0, "UInt", 0, "UInt", 1, "UInt", 0, "UInt", 0, "UInt", 5, "UInt", 0, "WStr", face, "Ptr")
+        old := DllCall("SelectObject", "Ptr", hdc, "Ptr", hf, "Ptr")
+        sz := Buffer(8, 0)
+        if DllCall("GetTextExtentPoint32W", "Ptr", hdc, "WStr", txt, "Int", StrLen(txt), "Ptr", sz)
+            w := NumGet(sz, 0, "Int") + 2
+        DllCall("SelectObject", "Ptr", hdc, "Ptr", old)
+    }
+    if hf
+        DllCall("DeleteObject", "Ptr", hf)
+    if hdc
+        DllCall("ReleaseDC", "Ptr", 0, "Ptr", hdc)
+    cache[key] := w
+    return w
+}
+
 ; Work area of the screen the Front window is on (falls back to the main one).
 FrontScreen(&l, &t, &r, &b, useActive := false) {
     hwnd := (EDGE_WIN && !useActive) ? EDGE_WIN : WinExist("A")
@@ -14366,6 +16093,60 @@ SPRITE_DATA["yard_12e__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+A
 SPRITE_DATA["yard_12e_r"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAAB4klEQVR42u3dMUoDQRQG4IkkCoJgY53GSvACEUEQQS9g4xH0AGIgbBPwApaewQOIleAFBEtRML2VhbGwW1K4LJqNmZl8X7UQM5Hx573HOJBWt7sZSFO/X5TPw2Exl99hyZ8BAUKAECAECAQIAUKAECAQIASIeLVtQR4eTz8bWWf7alkFQgtDgFgELfeBzD3TzEMqEFoYAkRwDkSEro9e/z5jhW7tPKQCoYUhQJiBiN3t3X35fLC/+6v5qWoeUoHQwhAgzEDkPA+pQGhhCBBmIEJmd4CmmYdUILQwBIjgTjQZ3INWgRAgBIjgHAhzjwqEACFAmIFI0sPTe/nc21pXgdDCECAwA1U621mZy+fevGxUvPIc1f6sHR+qQGhhCBAChACBACFApKc9rzOPVFSfzSyuk4svFQgtDAHC/8II/3mnJ4Z1VCAECAEiA61eb88uUBoMChUILQwBQoBAgBAgBIjgHAhUIAQIASIT7dHo7ccXxuOP2jd3Oqu1P9PUOimKeQ+bWlMFQgtDgAgZfFdGVV8sisuJ5/PaftnUOjnNPTHs4SzWVIHQwhAgcpuBJvtilcl+WdW/p1kn9Rkotj2cxZoqEFoYAoRzIOdAzoFAC0OASP97490Hch/IfSC0MASIjH0DCHGwztTVlD4AAAAASUVORK5CYII="
 SPRITE_DATA["yard_12e_r__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAAB3UlEQVR42u3cMUoDQRQG4FlNK9hYW0gQrK0CgiCCdoJgs6VYeQGxCCm9QOwsU4qtIFaCRxAkCHoDm2CjYLekcFk0GzM7+b5qkWSUyc97j8lgNhp9BJppMLgunvP8cCZ/w4KPAQFCgBAgBAgECAFCgBAgECAEiHi1bEEavvrrtayzePqsAqGFIUDMg8x9IHPPJPOQCoQWhgARnAMRoav9tz+/97i/WjkPqUBoYQgQZiBid3f/UDzv7mz9an4qm4dUILQwBAgzECnPQyoQWhgChBmIkNgdoEnmIRUILQwBIrgTTQL3oFUgBAgBIjgHwtyjAiFACBBmIBrp8em9eO5sLKtAaGEIEJiBSl2ebM7k9968rvz489uDuPZn6WhPBUILQ4AQIAQIBAgBonlaszrzaIqys5l5lp9/qkBoYQgQvgsj/OednhjWUYEQIASIBGSdzrZdoNDt9lQgtDAECAECAUKAECCCcyBQgRAgBIjU/090u71W+ebh8KXyNXWt00Qx72Fda6pAaGEIECnMQGV9sde7GHs+q+yXda2T0twTwx5OY00VCC0MASK1GWi8L5YZ75dl/XuSdZo+A8W2h9NYUwVCC0OAcA7kHMg5EGhhCBDuAwX3gdwHAgFCgIjXN+69w24Tgh2oAAAAAElFTkSuQmCC"
 SPRITE_DATA["yard_12e_r__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAAB70lEQVR42u3cMUoDQRQG4FmNnYKNiFUqG48QEBQR9AI2nkKwEMUYEcHOE3gGDyBWgkewEURvYK8Su2ULh6jZJLOT76sWTEaZ/Lz3mAwWyyvtQDNdnF+Wz6dnJxP5G2Z8DAgQAoQAIUAgQAgQAoQAgQAhQKSrZQvy8HzQr2Wd1etCBUILQ4CYBoX7QOaeYeYhFQgtDAEiOAciQTe7b/+fsUJ74DykAqGFIUCYgUjd3f1D+by9tf6n+Sk2D6lAaGEIEGYgcp6HVCC0MAQIMxAhsztAw8xDKhBaGAJEcCeaDO5Bq0AIEAJEcA6EuUcFQoAQIMxANNLj03v53FlbVIHQwhAgMANFHW7OT+T33r4uRX7yktT+LOztqEBoYQgQAoQAgQAhQDRPa1JnHk0RP5uZXvvHnyoQWhgChO/CCOO805PCOioQAoQAkYGi09mwC5S63Z4KhBaGACFAIEAIEAJEcA4EKhAChACR+/+Jni0+Br75qz838DV1rdNEKe9hXWuqQGhhCBAhgzvRsb7Y611Vno9+fH21X9a1Tk5zTwp7OIo1VSC0MASIkME5ULXnVftiTLVfxvr3MOs0fQZKbQ9HsaYKhBaGAJHbDPSbc4IQ+d6krnWm4RxonHs4ijVVILQwBAj3gdwHch8ItDAEiMb4BgSAst9jAJ5RAAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_13"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACp0lEQVR42u3dsWoUURjF8awkFr5ChAFJsRa+QDQgiE0KLYRtbMXeKmpQlkDAVL6ATyBYaLEERBAWxcJqLVwLBSF5BZsEtJvcSCY7k92bnTvz+1d3wmTmzjeH8x1uLplOlq0szIPNzX4+3t7uLyBNLigBCAgEhDRZVILTuXuvl4+73e6J54zH43z89s3rVs2HA4GAQECQgZpPmC3MhwOBgEBAaFcG+r3xIIkHC9dL2nDf2PMpWk/iQNDCQEBocgaKkXseHu7l4yxCv+/1et5uJMI8xIGghYGA0LQMFOael2sbZ77Bo+FO1AcIc8/zZ0+80UgU1ZYDQQsDAaEJGWia3PP+wzAf3761NpeHGf/46Y1yIBAQCAionIGqEuYecCCAgEBAaHIGipF7wvWnbOeVt8KBQEAAASF6Bira71y4j+fi5IsOhp9V9hSuv1ufeM6nOwMOBC0MICBEzEB1m5A1IQ4EAgIICMlmoG/fj8bXrqryf6SyxsOBQEAgIDQ5A/1d/5UfdAZXajW55eXLJ/58f3/Pm+NAICAQkBJgqgzUpIcZjUbeKAcCAYGAgFIZ6P7Tw6OjGwoCDgQCAgGhHRno2FG4j2dWxLhmwLHvWJX4pjrORtG36DkQtDAQEBKls7v7sdIvbG315z7pMvuB6vbt0tTxzVRoYSAgNIwk9wMV7ZUO+frF/yg6j5pzIGhhICAkSmd19aYqgAOBgEBAaBuLZf6udHDwZ+I5S0uXKt14VteMMbdUqEMNORC0MBAQEqWTZSuV+mK//yIYP67UL2d1zRhzSz33zKuGHAhaGAgITc5AYV8sIuyXZTLQNNeMMbcUM1AdasiBoIWBgNDkDDTNOkGMa1oHqk8NORC0MBAQmpaByvTdabKF/UDx8tB51pADQQsDASFR/gG1SOsdPDV8RwAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_13__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACpklEQVR42u3dsYoTURjF8Y0EG1/BSlmIhS+wuiBICrewEdKk8BHESleIhKRYrcTWzmKbgI1FXAiCEPQBYmFk0bcI2yxoN3uVTJLZzCS5k9+/urPMTm6+OZzvcHPhViaTs511cHz8IRk3m492ECdXlAAEBAJCnFSVYDaHrW4yrtVqU+8Zj8fJ+Kjb2qr5cCAQEAgIMlD5CbOF+XAgEBAICFFTyfpb2LX3b3P54HfV68m4iN/CwvUSLE/aehIHghYGAkKZM1BeuSeNyeMnueeeRqPh7eZIr9ebmoc4ELQwEBDKloHC3PNm/9mlP+Dp8HWhGSjMPS9bh97oCuh0jzgQtDAQEGKnmlfuGXweJuP6/f21fJnxz1/eKAcCAYGAgMwZKCth7gEHAggIBIQyZ6Aick+4/pTX3iBwIBAQCAiYlYHS9jun7uO5Ov+h/eE3lZ3BnY8Hc+/5+rDPgaCFAQSEAjPQpk3ImhAHAgEBBIRoM9D3Hxfj27dU+T9iWePhQCAgEBDKnIH+HPxOLir9Gxs1uXr9wdS/DwafvDkOBAICASkBlspAZfoyo9HIG+VAICAQELBQBmq+OL+4uqsg4EAgIBAQtiMD/XMV7uPJiyKeGRCe27DImeq4HGln0XMgaGEgIERK5eTkS6Z/6HTaa5/0IvuBnJlaXNbkQNDCQEAoAVHuB0rbK43V15wDQQsDASFSKnt791QBHAgEBALC1mWgtHPjQ3Z3b8695/Q023mleT2ziLnFwibUkANBCwMBoWwZKK0vttuvgvHzTP0yr2cWMbfYc8+6asiBoIWBgFDmDBT2xTTCfrlIBlrmmUXMLcYMtAk15EDQwkBAKHMGWmadoIhnWgfanBpyIGhhICCULQMt0neXyRb2AxWXh1ZZQw4ELQwEhEj5Cy4Z/2fSeUORAAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_13__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACs0lEQVR42u3dMWsUQRjG8axGv8KRKkSbs/ALRAOC2KSwPJH0gqWVUTk9EwStLP0EIrYWR0AE4VAsrM7Cs0jS2PgZjMRuM8ptbi93k9vZ+/2r2TCZnX3n4X0fhuEmaywtL8yC7afP8nb7yaMFpMkZIQABgYCQJotCcDy3bm/k7WazObTPYDDI22/fvJ6r+chAICAQEHig+hN6C/ORgUBAICDMlwf61b6bxIeF+yXz8N7Y8ynaT5KBoISBgFBnDxTD99w5+Jm3GxHqfavVsrqRCP2QDAQlDASEunmg0Pe8XLt/4hfc672I+gGh73ncfmBFI1EUWxkIShgICHXwQJP4nvcfenn7xvW1mXzM4MeuFZWBQEAgIGBsDzQuoe+BDAQQEAgIdfZAMXxPuP/U2H5lVWQgEBBAQIjugYrOOxee4zk/etBu77PIHsOVd+sj+3y62ZWBoIQBBISIHqhqE7InJAOBgAACQrIe6Nv3o/blS6L8H6ns8chAICAQEOrsgQ7X9/KHrHuhUpO7uLIy9O+7+/tWTgYCAYGAhAATeaA6fUy/37eiMhAICAQElPJAGw8Pjp6uCghkIBAQCAjz4YH+eQrP8UyLGGMGhPc2lLlTHSej6C56GQhKGAgIiZLt7Hwc6x+2tjozn3SZ80BVu7s0ddyZCiUMBISakeR5oKKz0iFfv/iNotOIuQwEJQwEhETJVleviQJkIBAQCAhz54EaS8sjO53Nfo/s8+fw3FgvntaYMeaWClWIoQwEJQwEhERZHLcudjrPg/bm0P5F9XJaY8aYW+q+Z1YxlIGghIGAkCiF+0BhzQvrYhFhvSzjgSYZM8bcUvRAVYihDAQlDASEOnugMvsEIdPaByoaM8bcUvRAVYihDAQlDASEunmgMnV3Em/hPFA8P3SaMZSBoISBgJAofwFnKe3qnrvXDQAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_13_r"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACiUlEQVR42u3dv2pTURwH8EZTB1+hQhaHOPgClYIgLh10ELK4inunqsVwl4KdfAGfQHDQoYs4BYuDUxyMg0KhfQWXFnRLTyWH/Ls3nnPv5zPdtMnp5eTH7/fl5tK0Op2ba+Rpb68YH+/vF//lHK54G1BAKCDy1K76Dzx81Bsfd7vdic8ZjUbj4/fv3jbqfHQgFBAoIOqZgWLZIgWpnY8OhAICBcTKtGKfhYXXS1heFdeTws/Cnp6flLJm5+CNDoQRhgKiCdqx3NPryUCp56Gyck/oePfJXHlIB8IIQwGRawYKc0//5XM7UpHY3lZ9v9Hrrd2FX7sTHMfykA6EEYYCItcMFD4Y/fhpR2rs46fB+Pj+va258lMsD+lAGGEoIOqQgZCHdCCMMBQQMhApCu/XSSEP6UAYYSggZKBq3fmwPfU5nx8cekf/sTM4uHhwbfrzDwdHc+UwHQgjDAWEDERVqrj2owOhgFBAyEB5cI1nQd++XxzfvqUDYYShgCCzDNQEGxs3Jv78OLHz/LP9SwfCCEMBUasMNBwO7Qg6EAoIBUTjMhDM4vGLcx0IIwwFRPYZ6NL/KZ7hO9VZzFLfRR/e07OMstZZu6oDYYShgMid70xdkVlyT+x+oFXq9wsdCCMMBUQTtGNz9+uXI7tTohTyjQ6EAkIBwVhrc/OuXUAHQgGhgGia9unpycRfnJ39nvri9fXrU59T1jo5SnkPy1pTB8IIQwGRqUv3A8XmYlG8Co6fTZ2XZa1Tp9yTwh5WsaYOhBGGAqJuGSicizHhvIzN72XWyT0DpbaHVaypA2GEoYCoWwZa5jqB60Bp7qHrQBhhKCCYnIFmmZfz5hX3A6W5h+4HwghDAdFwfwHfN+YjhwbEjwAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_13_r__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAAClUlEQVR42u3dMWsTYRgH8EaLSz+EgxTiIO6VgiAB7eAiZDCCm6Oii7aQEMxQncSP0KFLwMWhizgF+wHiYEqxU7+AQ3Ap6HaekuMuyV187+73m640fXt98/A8fy5XrjGd/lyjnA4PP0THnc6D/3IOl7wNKCAUEOW0XvQv2O0OouNmsznzNZPJJDreH3RrdT46EAoIFBDVzEBJ2SIEoZ2PDoQCAgXEyjSSPguLXy9heUVcT4p/Fvbk4jyXNaePn+lAGGEoIGqXgeK5p91u250cDYfD3PPQxsH7Qs85Sx7SgTDCUECUNQM9fbEXfdHr7tqRFXg92M8lD2XJQO+2Xy68/vPR29Q8pANhhKGAKKm/7geanHy3IxX26fMoOm7d2Z4rP20czM5DOhBGGAqIKmQg5CEdCCMMBYQMRIiKuAdomTykA2GEoYCQgYp16+NO6mu+3D/yjv4jfk/P2pX01x+NjufKYToQRhgKCBmIohT9/186EAoIBYQMFC7XeBb09duf4xvXdSCMMBQQlCwD1UGrdW/2Nx7dDeo8f+2c6UAYYSggKpWBxuOxHUEHQgGhgKhdBoIsOnsXOhBGGAqIskt8VkbSM9VZTJZn0Sd9FnZ882pQf8vDH5d1IIwwFBCVykBxnpmaryzPxEi8H2iFer2+DoQRhgKiDtZDmLt1UNV91oFQQCggSqqxtXXbLqADoYBQQNQuAyV9Fra5eS31h09P05+xmtc6ZRTyHua1pg6EEYYCogoZKGku9vtvYsevUudlXutUKfeEsIdFrKkDYYShgKhaBorPxSTxeZk0v5dZp+wZKLQ9LGJNHQgjDAVE1TLQMtcJXAcKcw9dB8IIQwHB7AyUZV7Om1fcDxTmHrofCCMMBUTN/QbAzP6WUJsbnAAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_13_r__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACmElEQVR42u3dv2sTYRgH8MZG/4XiVIpLHMS9UhDEpYNjRLsLjp38RWqkCDo5+heIuDp0EadgcHCKg+mgk0tHZyt1S99KX3JJ7ur73n0+07Vc3qZvHp7ny+XgWisXV5fI0+6z55Pj3tMn/+U9nPMxoIBQQOSpXfUfuH1na3Lc6XROPWc8Hk+O371906j3owOhgEABUc8MFMsWKUjt/ehAKCBQQJyZVuy7sPB6CYur4npS+F3YvcOfpay5svtaB8IIQwHRBO1Y7ul2u3Yn8TxUVu4JHfTuz5SHdCCMMBQQuWagMPfs9B7ZkYrE9rbq+41ebTyY+7XbvaWpeUgHwghDAZFrBgp/GO9/tyM19uHjYHJ888bGTPkplod0IIwwFBB1yEDIQzoQRhgKCBmIFIX366SQh3QgjDAUEDJQta6935x6zqdbez7Rf2wPXh7/cGH6+XuD4Uw5TAfCCEMBIQNRlSqu/ehAKCAUEDJQHlzjmdPXb8fHVy7rQBhhKCDILAM1waW1tVN/f5DY+zza/KEDYYShgKhVBhqNRnYEHQgFhAKicRkIith6fKgDYYShgMjdieeFFXmmOvMp8iz62Hdhw6urSf0vd38t60AYYSggapWBQp6ZWq4iz8SIZaCztLPT14EwwlBANEE7Nne/fB7anRKlkG90IBQQCggmWuvr1+0COhAKCAVE4zJQ7Luw5dbvqS/+c3R+6jllrZOjlPewrDV1IIwwFBCZaheZi/3+i+D44annh/OyrHXqlHtS2MMq1tSBMMJQQGTqxHWgcOaFczEmnJex+b3IOrlnoNT2sIo1dSCMMBQQdctARa4ThBa5hhFbJ/cMlNoeVrGmDoQRhgKiDhmoyLycNa+4HyjNPXQ/EEYYCoiG+wtXc+dPn7UnTAAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_14"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACyUlEQVR42u3dMWsUQRjG8T25NDaCpYVncUXQUkE4EQLip4i5TgurVCqmyBEI2MVaO8MhxI8gVlYWlkqKK0JILMU0NhFit5nCc3ezu3c7e79/NXvMzu68+/C+D7PDXqfX6yfzYGNjlLa3t0eFzt3b+5CgGVwSAhAQCAhx0o19Av3+dU9xxkwmhzIQlDAQEHigOTAev8/ss7n53NOVgUBAICCgMg90MJ5UcuG336uZwPLyctre39/3RGUgEBAICKjMA1Xle0Ie33yUtreT/kIFfW33W2af3bVbMhCUMICAMAcPFPqe11fOLnyB9ZPOwgY39Dqhpwnb0/rkGUcGghIGAgKq8UBlfM/HT5/T9sMH90X2Al4nFt8jA4GAQEBomwcqSuh78H/vMs0PFfU9TfNGMhAICASERfFAdfiecP3pxmp79gbl2fdTx7kyEJQwEBCQ7YGm7Xeeto9n/U6OUU8ENknyreXUca4MBCUMBARke6Cm3VDsa0JF32EV/d2eaChhAAGhuR7oy9fz9t3b9U6gyd8EKrN3p8x+ahkIShgICMikc3bw5Pzo6E2jPNC9Zyv//H1nZydtx/hfGbF/H8h/ZUAJAwGhBXSFYPbE8v1DGQgEBAJCmz3Q6ss/6cH4aXwTePfjqqc4YwaJdSAoYSAgxO+BwoPwHVZV1DFmyPDaT09xxkwmMhCUMBAQ4vdAw+EwPfiVDDNP2NoaiRpkIBAQCAjRe6DYJxDuz4UMBAICAQE56QwGK6IAGQgEBALCotE9Pj7K7HR6+juzz9LS5UIXrmrMOu4tFpoQQxkIShgICJHS6fX6heriaPQqaL8oVC+rGrOOe4vd98wrhjIQlDAQENrsgcK6OI2wXubxQGXGrOPeYvRATYihDAQlDASENnugMusEdYxpHag5MZSBoISBgNA2D5Sn7pbxFvYD1eeHZhlDGQhKGAgIkfIXPigTjLJOuDQAAAAASUVORK5CYII="
+SPRITE_DATA["yard_14__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACyElEQVR42u3dsWvUYBjH8Zx00UVwdHCxhUMnURBOhIL4F3Q8e5sOTp1UXHp0cjtnR+vh5F8gTk4O4lKh0CuIiKPY4dpFqFvuHTyT9JK7vLnPd3oTkjdvnvx4nh9vXpLWeHySLILh8F3a7nY3Cp27t7efoB6cEwIQEAgIcbIS+w2srl7xFOfMaPRdBoISBgICD7QAhsO3mcdsbz/1dGUgEBAICCjNA134cr6kS78ppZd2u5229/e9I5OBQEAgIKA8D1Se75nw8NqDtH2cbCxV0Dd3v2Yes7t5XQaCEgYQEBbggULf8/Li6ZkvsHXUWtrghl4n9DRhe9oxefqRgaCEgYCAcjzQLL7n/YePafv+vbsiewavE4vvkYFAQCAgNM0DFSX0Pfi/d5nmh4r6nrp5IxkIBAQCwrJ4oCp8Tzj/dHzjpDHBzbPup4pzZSAoYSAgINsDTVvvPG0dz9atHL0eCWyS5JvLqeJcGQhKGAgIyPZAdRtQ7HNCRd9hFd1vTTSUMICAUF8P9OnzpH37ZrU3UOdvAs2ydmeW9dQyEJQwEBCQSev026PJ1o9XtfJAd56s/3P/YDBI2zH+KyP27wP5VwaUMBAQGsCKEMyfWL5/KAOBgEBAaLIH6j7/k24MH8d3A69/XvIU50wnMQ8EJQwEhPg9ULgRvsMqiyr6DOld/uUpzpnRSAaCEgYCQvweqNfrpRu/k17mCTs7fVGDDAQCAgEheg8U+w2E63MhA4GAQEBATlqdzrooQAYCAYGAsHQeaDzO/g7h2trVzGMODg4LXbisPqsYWyzUIYYyEJQwEBCa5oGm1cV+/0XQflaoXpbVZxVji933LCqGMhCUMBAQmuyBwro4jbBe5vFAs/RZxdhi9EB1iKEMBCUMBIQme6BZ5gmq6NM8UH1iKANBCQMBoWkeKE/dncVbWA9UnR+aZwxlIChhICBEyl9kkhkQToXzQwAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_14__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAAC2ElEQVR42u3dsWsUQRjG4T09a8EmxsI0KQ4tFYQTISD+CVaa67SwSqWihDsjgt1Za2cIFjbBVqysUlgqKa5QEbESU6vEbjNF1t3N7d7t3D2/avaYnd395uX7XmaHvdbC4lIyDR4/epK21/sPS537Zns7QTM4JgQgIBAQ4qQd+wMsL581ixNmNPoqA0EJAwGBB5oCW1uvcvv0+/fMrgwEAgIBAZV5oB+vv1Ry4RefqnmATqeTtnd3d82oDAQCAgEBlXmgqnxPyK1zN9P2erI0V0Ff3fyY22dz9bwMBCUMICBMwQOFvufZyf0jX2BtrzW3wQ29TuhpwnZWnyLjyEBQwkBAQDUeaBzf8/bd+7R97eoVkT2C14nF98hAICAQEGbNA5Ul9D34v3fJ8kNlfU/TvJEMBAICAWFePFAdvidcfzp9fXb2BhXZ91PHuTIQlDAQEJDvgbL2O2ft41m7WGDUPYFNkmJrOXWcKwNBCQMBAfkeqGk3FPuaUNl3WGV/tycaShhAQGiuB9r5cNC+dKHeB2jyN4HG2bszzn5qGQhKGAgIyKW1//n2wdG3543yQJfvrhz6+3A4TNsx/ldG7N8H8l8ZUMJAQJgB2kIweWL5/qEMBAICAWGWPdCNB3/Sg6078T3Ay++nzOKE6SbWgaCEgYAQvwcKD8J3WFVRx5ghvTM/zeKEGY1kIChhICDE74F6vV568Cvp5Z6wsTEQNchAICAQEKL3QLE/QLg/FzIQCAgEBBSk1e2uiAJkIBAQCAhz54EWFvO/Q3i89Tu3z9/9E6UuXNWYddxbLDQhhjIQlDAQECKlXbYuDgZPg/b9Q/tn1cuqxqzj3mL3PdOKoQwEJQwEhEjJXAcKa15YF7MI62URDzTOmHXcW4weqAkxlIGghIGAMMseqMg6QUhV60BZY9ZxbzF6oCbEUAaCEgYCwqx5oCJ1dxxvYT9QfX5okjGUgaCEgYAQKf8Ax1kV34gDmAcAAAAASUVORK5CYII="
+SPRITE_DATA["yard_14_r"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACpklEQVR42u3dMWsTYRgH8EbaxUVwFLEOAYOOCkJAKIgfwS613XRunMRCSYeCOvkZLA5+BhEEccggTkKGDCK2Y6GLSwVdJH2HhLvz3ru+d/n9piu9vC1vH57nz+Wa64xGX5dIw/r6w0Ln7+wMp8f7+8Nz+Z0v+LOhgFBANNNy+EW3e82O1Gwy+aEDYYSBAuKcMxDV2dt7qQOBAkIBIQMttF6vNz0ej8dR1vz+dhJlnesbXR0IIwwFhAyUkM2Db5nnHGzeWqg/3uObj6KvGWapPHlIB8IIQwEhA8XPOmGmCY/nnZNnnUXz+tKfEnmok5mHdCCMMBQQMlAcRbOO3JPf+w+fpscP7t8rlJ/m5SEdCCMMBYQM9P+KXvspmntko/J5SAfCCEMBIQPVl4fqfG1TxLr3OVYe0oEwwlBAyEBx5LmWU8Vr22r75Ow9rO07OV5wUiyH6UAYYSggZKBqc0+e+4TyvKfWRFVc+9GBUEAoIGSgtJS5d6fM/dR1ivWZQHmMvpwd372tA2GEoYDgn074vLCUn5XR1s8HCp+VMRgMZp7z+dXHtDLQ1Sc6EEYYCoima8xnJPp/Lh0IBQQKiKoy0Jujy3akZv2l5j0zdeP5bx0IIwwFRKsy0NaVYztSs0mO253D97PKiLWODoQCQgHRtgxEmp6+W6vtZ+3uDjPP2bqhA2GEoYBoVwYK788FHQgFhAKixTr9/ppdQAdCAaGAWDTLh4c/Z37j9PRX5otXVi5mnhNrnSZKeQ9jrakDYYShgGiozupqN3MuDocvguNnmfMy1jptyj0p7GEVa+pAGGEoINqWgcK5OE84L+fN7zLrND0DpbaHVaypA2GEoYBoWwYqc53AdaA099B1IIwwFBDMzkB55mXRvOJ+oDT30P1AGGEoIBbcX+QYDo3zfBHfAAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_14_r__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACrUlEQVR42u3dMWsTYRgH8EZcdBEcRVxsMdQuoiAEhIL4CRxju9k5cRKHkkxVJz+DpYODn0AEQRwySCYh0HRxcBQ6VBdBF2neIeHueu9d7y6/33SFu7fy9uF5/lzOXGs0Gq9QDRsb7UznHxy8Pz3udh+fy7/5gj8bCggFRD1dDH9YXb1hR0o2nX7XgTDCQAFxzhmI4gyHrxLP2dsb6kAYYaCAkIEaq92efeY1mUyirHl5fCnKOr/u/NaBMMJQQMhAFbK1/y3xnP2t20v1x3u6/iT6mmGWSpOHdCCMMBQQMlD8rBNmmvB40Tlp1lk2b678PfO1vXErMQ/pQBhhKCBkoDiyZh25J70PHz+fHj96+CBTflqUh3QgjDAUEDLQ2WW995M198hG+fOQDoQRhgJCBiovD5V5bV3EevY5Vh7SgTDCUEDIQHGkuZdTxLVN1TuefYbVu5figuNsOUwHwghDASEDFZt70jwnlOYztToq4t6PDoQCQgEhA1VLnmd38jxPXaZY3wmUxujr7Pj+XR0IIwwFBP+1wveFVfldGU39fqDwXRn9fn/uOV9ef6pWBrq+owNhhKGAqLvafEei/8+lA6GAQAFRVAZ6++OqHSlZZ6V+70ztvvijA2GEoYBoVAbavvbTjpRsOk0+J/w8K49Y6+hAKCAUEE3LQFTTs3ebpf2u3d1B4jnbt3QgjDAUEM3KQOHzuaADoYBQQDRYq9PZtAvoQCggFBBLl4FOTua/D3xt7WbixYeHR4nnxFqnjqq8h7HW1IEwwlBANCEDLZqLg8HL4Ph54ryMtU6Tck8V9rCINXUgjDAUEE3LQOFcXCScl4vmd5516p6BqraHRaypA2GEoYBoWgbKc5/AfaBq7qH7QBhhKCCYn4HSzMusecXzQNXcQ88DYYShgFhy/wDhDBe8zhjJCgAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_14_r__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACtElEQVR42u3dv2sTYRgH8EbrLLj4A9GlYKijghAQCuIqXZy03XRunESxJoigTv4NdhL/BBEEccggTkKGLDqIk9BZS10kfYWEu/Peu753+XymK1zeljcPz/Plcs11RqPPS6Thxvp6ofOfDJ9Ojx89fngof/MRbxsKCAVEMy2HP6ysnLMjNZtMvulAGGGggDjkDER1hsPnOhAoIBQQMtBC63a70+PxeBxlzR9vvkZZ59TN8zoQRhgKCBkoIRs7XzLP2dm4uFBv3p3V29HXDLNUnjykA2GEoYCQgeJnnTDThMfzzsmzzqJ5eXy/RB7qZOYhHQgjDAWEDBRH0awj9+T39t2H6fH1a1cL5ad5eUgHwghDASED/b+i136K5h7ZqHwe0oEwwlBAyED15aE6X9sUse59jpWHdCCMMBQQMlAcea7lVPHattraPfgMa+tyjhfsFsthOhBGGAoIGaja3JPnPqE8n6k1URXXfnQgFBAKCBkoLWXu3SlzP3WdYn0nUB6jTwfHVy7pQBhhKCD4qxM+LyzlZ2W09fuBwmdl9Pv9med8fPE+rQx09q4OhBGGAqLpGvMdif6fSwdCAYECoqoM9Or7CTtSs95S856ZeuvBbx0IIwwFRKsy0OaZn3akZpNJ9jnh51llxFpHB0IBoYBoWwYiTfder9X2u7a3B5nnbF7QgTDCUEC0KwOF9+eCDoQCQgHRYp1eb80uoAOhgFBALFwGOnl69vPAj3Z+Zb54b/9Y5jmx1mmilPcw1po6EEYYCoiGWs4zFweDZ8Hx/Znnh/My1jptyj0p7GEVa+pAGGEoIBrqn+tA4cwL5+I84bycN7/LrNP0DJTaHlaxpg6EEYYCom0ZKM91glCZaxjz1ml6BkptD6tYUwfCCEMB0YYMlGdeFs0r7gdKcw/dD4QRhgJiwf0BbaIQqqT0ujQAAAAASUVORK5CYII="
+SPRITE_DATA["yard_15"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADOklEQVR42u2cPWgUQRTHs5Ig2hxYCaeexRWKQhpFiBoPREgj2EZtIoFr7dQEdA1ErcQ2IEkTSCuY4kCEMyqcX2DAj8bCrxO7mEIlRNBu7hW33OzHuPP2fr9qbklm3sz+ee/PMLNBpVIdyIPp6dC0Z2fDAdDJFpYAEBAgIEBAgIAAEBAgINDCoPYJjI+f5y2SgQABAQICcO6Bth1dzGjoD5lPZmmpd2yNnVs77btvEo81Nnmw0/6+kdi32cS8uvrStBe+lBLHPLF73bSHhw9l4jvJQEAJAwQERfZA2fmeDrebVW8XRfobLUh/QwYCShggIIDkHkj6nvqVI4kHmLv5LJeJyf0e117HaiyLvSK53+Pa69iMZbNXRAYCShggICiCB0rjex48fGzap04ez31iz9d+arGbhlbrNRkIKGEACAh8KcyWvsc3rm50n9rm5q+uz4eGtsfqP6t+JPX6pLqYyUBACQMEBP3igVz4Hrn/9Ptp73teUXfBNN4R036vjQwECAgQECgl2He25VVANh4oykPY3LHyzfdoiTkqfjIQUMIAAYFSvPs+UNw9ISADAQICBATgiwda//zEtEt7jnk14dK1A6Y9cfhe4n4WXpzpzPf6W6cxf7xfNu07QTNxPxf/1kx77+k2GQgoYYCAoK890Psb8+bH/qkLXgVXLu/q+rzd/up0XOlvtCD9DRkIKGGAgAB6e6CiTkzu97j2OjZj2ewVyf0e117HZiybvSIyEFDCAAGBVg90bupPISf249U3r+IJLP7m07tHnq1i7295k4GAEgYICLR6IPlDnuPJijR97kjjOZbXuj73+Vs7Jy5V1cVMBgJKGCAgUErQaDRj/cPMTJh70KOjNd4cGQgQECAglgDSoPI80MpKkzdHBgIEBAiIJYA0BCMjNVYByECAgAABQb8xaHPPPOociSSrsylx+3QRmxZ8WEMyEFDCAAGBUoJKJd453DC8JdqXY9XLrPp0EZt235PXGpKBgBIGCAiK7IFkXYxC1ksbD5SmTxexafRAPqwhGQgoYYCAoMgeKM0+gYs+2QfyZw3JQEAJAwQERfNANnU3jbfgPJA7P/Q/15AMBJQwQECglH+0kiCj9trCPQAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_15__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADT0lEQVR42u2dPWgUQRTHs2IQbAJCSq85AwqChYoYvHAoB0khCAoRt4ootmKjBgJHAn4VklaUpApoIdh5cCjnKXh+BBXEK0IKI9hqijNIBO2GV9yysx/jzkx+v+rdspl5M/fnvT9ze5eg19sYKIKlpccqDsPTA+Am29gCQECAgAABAQICQECAgMAVtru+gLm527yLVCBAQICAAIx7oIMXP+Uy8ZVq/ouZmbkae8/a8UMqbjz4nHqu8Qv7VVx6/j61b9PJeXPzt4oXvw2lznlq97qKBwd35OI7qUBACwMEBD57oLx8j+Rua4+Kw9CuTZH+xhWkv6ECAS0MEBBAeg8kfc+l60dST3Dv5ptCFibPe0x7HZ25dM6K5HmPaa+jM5fOWREVCGhhgIDABw+Uxfc0n71Uce1EpfCFvf3Rs2qjSxr3dDofrcq5UonXABUIaGGAgMAHD5QU6Xts48yHbt/rIyPlvtdXVlYTjZ/XODqew+acqUBACwMEBI4SyN8H0jkH0vE98hwo6Wdhy/cPxN7Dd8GoQICAABAQZPVAe891rEpIxwNF+SGd71jZgIs5R+VPBQJaGCAgcBTrfh9InkUl9UNABQIEBAgIoEgPtL72SsVDpWNWLfjoo7Mqnjr8JPU4i+9Oqfj15EOjOe9cHVfxfNBKPc7lv1UV/yo3qEBACwMEBFvaA3VvLKgX+6bPW5VcrTbR93qz+dTovNLfuIL0N1QgoIUBAgKI90C+Lkye95j2Ojpz6ZwVyfMe015HZy6dsyIqENDCAAGBqx4onP7j5cJ+Ln+3K6HJ+Fu+fnlhVcrDZSoQ0MIAAYG/Hki+kM/x5EWWMXdlmLd7p933us2/tTN8csO5nKlAQAsDBASOEjQarUR/MDtbLzzpsbEq7xwVCBAQICC2ALLg5PNA7XaLd44KBAgIEBBbAFkIRker7AJQgQABAQKCLeeB5P/KiCLqORJJXs+mJB3TRG6uYMMeUoGAFgYICHzzQFF9sV6/JeJrifplXmOayM1131PUHlKBgBYGCAh89kCyL0Yh+6WOB8oyponcXPRANuwhFQhoYYCAwGcPlOWcwMSYnAPZs4dUIKCFAQIC3zyQTt/N4i14HsicH/qfe0gFAloYICBwlH9i6zic1lKNqQAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_15__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADRUlEQVR42u2cP2gUQRSHsxo7IWhzpjBnUNCAoI0EgoYLIlraCVocJ4KtNqIJ4hmJWomtIDksbcTyRMQzWpyKEEEMghKNIGoTg1qIytlNXrHLzf4Zd97e91WTZTPzZvbHez8euxeUBst9eXDp4owZn78w1Qc6WcMRAAICBAQICBAQAAICBARa6Ne+gVq1xlMkAwECAgQE4NwDbZi4ndHSbzPfTONWo+s9raH1Zty8+SrxWodO7DTjytKPxL7NJuY3Cy9X7/84kNwvbl4x4+0juzLxnWQgoIQBAoIie6DsfM8q11rbvD0U6W+0IP0NGQgoYYCAAJJ7IOl7Tp4bTbzAjStPc9mY7Pe49jo2a9n0imS/x7XXsVnLpldEBgJKGCAgKIIHSuN77j94bMYH9u/LfWPPln+qexjt9jwZCChhAAgIcvBAcZG+xzfOfO+EXl8b/A69/rezLtb8Wc0jqdaq6mImAwElDBAQ9IoHcuF7ZP9p+eGRrvdHfQum8Rsx7d+1kYEAAQECAqUEO462vQrIxgNFeQibb6x88z1aYo6KnwwElDBAQKAU734fKG5PCMhAgIAAAQH44oFWlp6Y8cDQXq82XJrZbca1PXcTz9N4ftiMv0zNO435870tZnw9aCWe51SnYsabDr4nAwElDBAQ9LQHWrg8a/4YmTzuVXBbh4dDr79bXHS6rvQ3WpD+hgwElDBAQADdPVBRNyb7Pa69js1aNr0i2e9x7XVs1rLpFZGBgBIGCAi0eqBjk38KubFvLz6pi/nD60eeRVQmAwElDBAQFNYDyT/kezxZkWbOjSnW/XXna+h1n39rZ/R0WV3MZCCghAECAqUEzWYr1j9MT9dzD3p8vMKTIwMBAgIExBFAGlS+DzQ31+LJkYEAAQEC4gggDcHYWIVTADIQICBAQNBzHqg02P2916j3SCRZvZsSd04XsWnBhzMkAwElDBAQKKU/bl2s16+K8dnQ+6PqZVZzuohNu+/J6wzJQEAJAwQESonsA8maJ+tiFLJe2nigNHO6iE2jB/LhDMlAQAkDBARF9kA2fQJJVn2gqDldxKbRA/lwhmQgoIQBAoKieSCbupvGW/A+kDs/9D/PkAwElDBAQKCUf+jcJR9kMx7qAAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_15_r"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADKUlEQVR42u2cPWgUQRiGs7JBtEkbOM2lSKeQRhGiYkAEG8E2mCYQuNbO08C5FlErsRXENEJaQQtBAmc0EPwBA5q0Gj2xMl6hEiJotzfCDruzO7M7M/s81bB3N/vt3Mv3vgxzFzSbE0PgJgsLUTxeXIwqqWEfXwMgIEBAgIAAAQEgIEBA4ArhzMwsq1Ahy8sP6UCAhQEgIKggA+ny442NN/F46fNI7nnmDvfj8eTksdT3ixlOtf6no/sH4/vvc9d8fv7oYPxtV6lmXRw4qSdL/V5Tq40OBFgYICDwIQPpQswxMorkJBOIOUaamQrkJBPc6eo/yyVmqSx5iA4EWBggIPA5A4l7PGXmJNl9s+wPiXs8peYkyX2z7A+ZoHX1RO7P3ruVnofoQICFAQICnzPQ+vo75x7s1c5PF5faKM9WXsTjc2dPK+UnWR6iAwEWBggIfM5ArdZ84vW9vV+J14eHDyoVoWsekc5u6FzNNuchOhBgYYCAwOcM5PpvxFysX/VMt66zz7ryEB0IsDBAQOAoQbsdKXmw6xnC9ZpNZCA6ECAgQEBQQ0KWwH5syz10IEBAgICADDTg4+NGPL4bdHPPc/nvdDwev9Az+vAj14/E47njj3LPs/T6Yjzu3/hg1Rfc3345eN6xU3QgwMIAAQFozkCyHCOjSE4ygZhjZBTJSVloNA4lXv9umWi2bj6gAwEWBggIapGBxD2eMnOS7L5Z9ofEPZ4yc5LsvrbtD9GBAAEBAgIyUDqfNp9bVnb6/yP/ePvVqooDj0Rz6dofOhBgYYCAoBYZ6MyV5Mxh83/tBE92nKtZhnimx4Z5hsboQICFAQIC5/nvt/FQLaur3cpr6HTU9EAHAiwMEBA4SmiD7wIdCBAQAAKCkgmmpqZZBaADAQICBAR1I+z1viS+IDvvIpLl7IuueVzE5jXUNScdCLAwQEDgKEGzOZHqi1F0Wxi3U/1S1zw+5R4b1tDEnHQgwMIAAYFvGUj0RRmiX8r8u8g8rmcg29bQxJx0IMDCAAGBbxmoyD4B+0B2riH7QICFAQICSM5AWfxSNa9wHsjONeQ8EGBhgICg5vwD6sQtZYRVFU0AAAAASUVORK5CYII="
+SPRITE_DATA["yard_15_r__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADMklEQVR42u2cP2hTURTGm5IiuHTqaBBiN6GDilgMFCVQB6Gg0EKmgtLVzSi0BApaHcRVFDsV6lBwLIgljYL1T6mCmKF0sIJr2+FZpIJu1zvk8t7Lu+/l3Pt+v+mShvtObz7O93G4SSEIDvvATZaWVtS6VrvWkxr6+RgAAQECAgQECAgAAQECAlcozs8/4BR6yOzsbToQYGEACAh6kIFs+fHR0W+1Xvwx2PU+0ycO1Hpg4Fjo+/UMF7f+3Utn1Xr12deuax6/cVqtS2ufYtVsizM3v1jZZ/PpCB0IsDBAQJC7DGQLPceYSJKT0kDPMSaS5KQ0eNQ8lWqWipKH6ECAhQECAp8zkD7jyTInmZ4bZT6kz3iyzEmm50aZD6XBzJ3zCfLQ+9A8RAcCLAwQEPicgTY2PosqulIJ9/UPe4GomksCanj1+o1aVy9XYuUnUx6iAwEWBggIfM5ApswxPFzu+Pr29k6sImzto3N9q+1czZLzEB0IsDBAQOAZhXq9wSkIIcqd7rh3n/VZjp57TJjy0JP7zIEACwMEBP5mIBe/p53ke2Eu1mzr+190IEBAgIAg5xQ5AvlIyz10IEBAgICADPSf4zvjav240Ox6n1t/x9T6V3k11X/+wosptZ4+97LrfRY/Tqj1u8llUR/wwe5btR4sXaQDARYGCAjAcgYy5RgTSXJSGug5xkSSnBSFavVK5z+cXBB1Vu17z+lAgIUBAoJcZCB9xpNlTjI9N8p8SJ/xZJmTTM+VNh+iAwECAgQEZKBwvn9bF1X0UDn8PfubP2Wd9KQ/oqnd/UMHAiwMEBDkIgMNXT3s+Lrk39ppP2w5V7MJ/U6PhH30H3ykAwEWBggIHIXfBxJEq9XseQ1zc/H0QAcCLAwQEDhKUYLvAh0IEBAAAoKMKYyOjnEKQAcCBAQICHKXgYIg3l0fnSh3X2zt4yKSz9DWnnQgwMIAAYEPGcjki43Ggrauh/qlrX18yj0SzjCNPelAgIUBAgLfMpDuiyZ0vzT5d5J9XM9A0s4wjT3pQICFAQIC3zJQkjkBcyCZZ8gcCLAwQEAAnTNQFL+Mm1e4DyTzDLkPBFgYICDIOf8At/U/E5gBY3YAAAAASUVORK5CYII="
+SPRITE_DATA["yard_15_r__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADLUlEQVR42u2dMWgUQRiFb/XshGB1pvA0GBBBMI0EgsKJiJZ2FhbHgmCrjZwG44lErMRWEA9LG7FURDxjiqAIEcRgpxFELYwhWojK2U0mssPN7M7szux+XzUsd//OzT7+9xjm7qLG6M4ahMnVK7NifOnydCFz2MRjAAQECAgQECAgAAQECAhCoR63Y1ahQHp3e3QgwMIAEBAUkIFs+fG7pdfrdT6OpK4T71gV4z179w9/vZThTOffb24V44e336Se8/HT+8S4tfzDaM622Hb4npU6K09P0oEACwMEBJXLQLaQc4yKLDnJBXKOUZElJ7ngRn/caZbSyUN0IMDCAAFBmTOQvMeTZ05S3Vdnf0je48kzJ6nuq7M/5IIzFyZTv/dWbXgeogMBFgYICMqcgRYWFoP7YC9WfvJ0/+Pxk+difPTIIaP8pMpDdCDAwgABQZkzUDtuJ17fHP1OvP53sMVoErbqyJxfGwQ3Z5/zEB0IsDBAQFDmDBT6d8RCnL/pmW5bZ59t5SE6EGBhgIAgUKJOp2vkwaFniNDn7CID0YEAAQECggpSZwn8x7fcQwcCBAQICMhA63x+tEuMb0b91HXODlpivP3Ye6cfvjE7IcbxgQep6/RenhDjL9OLXj3g1eV5MR5pHqQDARYGCAjAcgZS5RgVWXKSC+QcoyJLTtJh99hY4vVvnolm6dodOhBgYYCAoBIZSN7jyTMnqe6rsz8k7/HkmZNU9/Vtf4gOBAgIEBCQgYbz4e0zz6Y9/L/uv7/6xNN1xKmLf+hAgIUBAoJKZKDJc8mZw+ff2vl1/2twc1Yhn+nxoU6tSQcCLAwQEATPhu/GQ7HMzfULn8PMjJke6ECAhQECgkCp++C7QAcCBASAgCBnoqmpFqsAdCBAQICAoHIZqDFqdtZHRufsi606IeLzGtqqSQcCLAwQEARKXccXu93r0riT+HrZL23VKVPu8WENXdSkAwEWBggIAmXDPpDsebIvqpD9UuXfWeqEnoF8W0MXNelAgIUBAoKyZSCdfQKZLHsYqjqhZyDf1tBFTToQYGGAgKAMGUjHL03zCueB/FxDzgMBFgYICCrOP4soMH6KReHWAAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_16"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACcElEQVR42u3asWsTYRgH4ETSRZQ6FUyFDJZ2d7BQEBRxc1QQnKTYf6CL2MGzUHBxcK2Iq4OjSEFEwamLu0U320InMyiFOrid32BIzrtLvu/yPNPdkVwu3/1435fj2r3eQmsSNjayfHtrKyv03Z9Lxy3icMoSIEAIEGnqpP4Hustz7uKYHeweqUBoYQgQZqCI/PjWz7fPXZx1vKbjKhBaGALENM5A95a2q3qaYPVVIAQIBIioZ6Dq5p5gAnrdtfoT9Pzmi3z79rNbQ4+rQGhhCBDTMgOFc8/s02v//QP99Q9WWQUCAUKAiHoGKjP3vHv/Kd++cf2KlVWBQIAQIJKZgYoK5x5UIBAgBIgmz0B1zD3h86eXX9bcFRUIAQIBovYZaND7zoPe47k8wkn7b70DpAKBACFAxD0DxXZBngmpQAgQCBCpzkB7h5/z7cXzl6yyCgQChAAR3Qz0aPtVvvN47U5UFzc/f+HfM1brqzunAiFACJAlQIAQIAQIAYJiOncf/s53Fq3H1Lj/ZrXQcRUILQwBomkzULgTvsdTlVLnPOsGqUAIEAgQtWjv7Hws9IXNzWziF7135u/7QN3lOXdxzA52j1QgtDAEiNR1Uv8DYT9GBUKAECAYUXtl5apVQAVCgBAgpk1nf//70A+dnPwa+pmZmdOFfriqc9ZxbamIYQ1VILQwBIhEtXu9hUJ9McueBNsPCvXLqs5Zx7WlPvdMag1VILQwBIgmz0BhXxwk7JejzEBlzlnHtaU4A8WwhioQWhgCRJNnoDLPCeo4p+dA8ayhCoQWhgDRtBlolL5bZrbwPlB989A411AFQgtDgEjUH9AV9DXPkYbFAAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_16__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACcklEQVR42u3aMWsTYRgH8EYyVupUMItDST+Ag6UFQZEMgkuxgpBR9AuIULoYOwni4Ko4FhwUF5GCiIKDdPEDtHaN0MkMoYtDt/MdDMl5d8n7Xn6/6e6aXi7v/Xmeh+Maw+Hpwizs7b3Ltrvd27n+99Jme4E4nLMECBACRJqaqf+A1tqyuzhl/YMTFQgtDAHCDBSR38eDbPvCypLjFR1XgdDCECDmcQZ6tvm9lC9ubVl8FQgBsgQIEHHPQGXNPaH+29bfna4bMW2vbr3Otu+82Bp7XAVCC0OAmJcZKJx7lp5f/+8vGDz8YpVVIBAgBIioZ6Aic8+nz9+y7c6Nq1ZWBQIBQoBIZgbKK5x7UIFAgBAg6jwDVTH3hM+fHr1fd1dUIAQIBIjKZ6BR7zuPeo/nygQnHXz0DpAKBAKEABH3DBTbBXkmpAIhQCBApDoDHf76kW2vXrxslVUgECAEiOhmoMcv32Q7Tx7cjeriOp2b//7DohunAiFAIEAIEAKEACFAkFOzu/Mn21m1HnPj/od7uY6rQGhhCBB1m4HCnfA9nrIUOud5N0gFQoBAgKhEY3//a65/2N3tzfyiDxd/ZtuttWV3ccr6BycqEFoYAkTqmqn/gLAfowIhQAgQTKixsXHNKqACIUAIEHM3Aw2Hp2M/1G6vjP3M0dFxri8u65xVXFsqYlhDFQgtDAGibjPQqL7Y6z0Ntrdz9cuyzlnFtaU+98xqDVUgtDAEiDrPQGFfHCXsl5PMQEXOWcW1pTgDxbCGKhBaGAJEnWegIs8Jqjin50DxrKEKhBaGAFG3GWiSvltktvA+UHXz0DTXUAVCC0OASNQZlXoAry04MAwAAAAASUVORK5CYII="
+SPRITE_DATA["yard_16__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACe0lEQVR42u3aMWgTURgH8ETjptSpJVlKKXTr4mChICji5qggdBJR6OwiijStCC4OToIirg6OIgUpCk5duriVdq3Qycw16Ha+oUfuzF3yXvL7TZfjcrm8+/N9H8c159rzjXF4tvk823668aTUd/vL/QZxOGMJECAEiDS1Uv8DnZVZd3HEjnaPVSC0MAQIM1BEfh32su2LizP217RfBUILQ4CYxhloffl9VU8TrL4KhACBABH1DFTd3BNMQB87Vn+M3t58l23ffnVr4H4VCC0MAWJaZqBw7pl5ee2/f6D38KtVVoFAgBAgop6Bhpl7vux8z7ZvXL9iZVUgECAEiGRmoLLCuQcVCAQIAWKSZ6A65p7w+dPrH3fdFRUIAQIBovYZKO9957z3eC4XOGnvs3eAVCAQIASIuGeg2C7IMyEVCAECASLVGWj/5162vdS+ZJVVIBAgBIjoZqCNNx+yD5sP7kR1cYsLC6fPWI0Dd04FQoAQIEuAACFACBACBOW01h7/zj4sWY+pcf/TvVL7VSC0MASISZuBwg/hezxVGeqcF9wgFQgBAgGiFs3t7W+lvrC11R37Re+f//c+UGdl1l0csaPdYxUILQwBInWt1P9A2I9RgRAgBAgKaq6uXrUKqEAIEALE1M1Ac+35gQedbZ4MPKb/51ypH67qnHVcWypiWEMVCC0MASJRrbJ9sdt9EWw/OvX4vH5Z1TnruLbU555xraEKhBaGAJGo3OdAYc8L+2KesF8WmYGGOWcd15biDBTDGqpAaGEIEJM8AxV5ThCq6jlQ3jnruLYUZ6AY1lAFQgtDgJi0GahI3x1mtvA+UH3z0CjXUAVCC0OASNRfd3L2qDtKH/MAAAAASUVORK5CYII="
+SPRITE_DATA["yard_16_r"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACUklEQVR42u3dsUsWYRwHcN94hahBhxfB18BB0d1BQQiUyKmxpqaI+gdcIkFvEVoaWo1obWiUlgiHJhd3g7Z8A6eEcLGhJa4bfLn39O6957n385kez/Ph5fHL7/fjOHhbnY07Y4Th9vHNQvdvbSXpenc3qeUz3/BvQ4AQIOLUzv7QXZlyIkPWOzxVgdDCQICoeQbK+vX9LF1Pzk24XtF1FQgtDASIsGYg4vJkca+Ufd4fP1eB0MIQIMxA/7x98C5dP3rzMPc6w9H72K10lhpkHlKB0MIQIJo8AxGvidfrV5+HNvPnIRUILQwBwgxE6D5/+Zqu79+7W2h+6jcPqUBoYQgQZiCaPA+pQGhhCBBmIOpU1rvPZc1DKhBaGAKEGYgQnW0epOvlQe7/dFBoDlOB0MIQIMxAVKWKZz8qEAKEAGEGosm+/TxK1wvTSyoQWhgCBGag4MzMxPHdbTt7H1QgtDAECAFCgECAECDiM9BzoGf7Twtdp9kev/yjAqGFIUCMxAxEvbLv9ISwz1hHBUILQ4CIXquz8f8dlO7KlBMZst7habpe+D1f++fZ3k5UILQwBIhR0O7Xj0EFQoAQIBqstbq65hRQgRAgBIhR0z45+XHpLy4uznP/eHz8Vu49Ze0To5DPsKw9VSC0MASISLVmZ+dz+2KSvMqsX+T2y7L2adLcE8IZVrGnCoQWhgDRtBko2xf7yfbLfv37OvvEPgOFdoZV7KkCoYUhQDRtBrrOcwLPgcI8Q8+B0MIQILh8BhqkXxadV7wPFOYZeh8ILQwBYsT9BYRa8JzNPyFrAAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_16_r__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACVUlEQVR42u3aMWsTYRgH8EY6CnUIBUO32n4AhxYLgiIJCC6iThnFTyBCcYgZBXFwVRwLDkoXcRHp4CBd/ACGDi4ROlmwdHFwkesNOS5H7nLvvfn9pjfX9OV4++d5Hq7XavfWlgjDz/1Roe/v7X1I1v3+vVru+YI/GwKEANFMy+kPne1VJzJn48NjFQgtDASImmegtN9HJ8n60vqK6xVdV4HQwkCACGsGolle3P1Wyj5P9q+pQGhhCBBmoP/e3HmbrB+8up97nfkYv+9UOktNMw+pQGhhCBAxz0A018rLmzPMQwe585AKhBaGAGEGInSfv3xN1t1b1wvNT1nzkAqEFoYAYQYi5nlIBUILQ4AwA1Gnst59LmseUoHQwhAgzECE6OTx+f+wtqb5/qeDQnOYCoQWhgBhBqIqVTz7UYEQIAQIMxAx+/Hre7LevHxVBUILQ4DADBScbvf2xOu9i4Og7vPZ63cqEFoYAoQAIUAgQAgQzTPVc6BHHx8Wuk7c+k//qkBoYQgQCzEDUa/0Oz0h7LPUVoHQwhAgGq/V7q0lHzrbq05kzsaHx8l688+V2u9nMBiqQGhhCBCLYDmrH4MKhAAhQESstbNzwymgAiFACBALNwOdnp5N/MHGxnruL49GR7nfKWufJgr5DMvaUwVCC0OAiGEGyuqLw+Hz1Ho3t1+WtU9Mc08IZ1jFnioQWhgCRGwzULovZkn3y6z+Pcs+TZ+BQjvDKvZUgdDCECBim4FmeU7gOVCYZ+g5EFoYAgSTZ6Bp+mXRecX7QGGeofeB0MIQIBbcP1R9/nP814GKAAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_16_r__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACXUlEQVR42u3aMWgTURgH8MbEuQ6h0lCQ0tLNxcFCQVDETo46OYl0cO5SFNuICC4OToIirg6O4iLSwamLSzfBNUInC24qdpHjCT1yZ+9y711+v+nlen2Elz/f93Fcp7++MEMcuvvdUvc/evg4Wz/Yud/Idz7lZ0OAECDS1As/DFbnnMiEjfYOVCC0MBAgGp6BQt+/HmbrM0uzrtd0XQVCCwMBIq4ZiLTcPf+6kn2e799WgdDCECDMQH+9vP4qW998dmPsdSZj9HZQ6yxVZB5SgdDCECDaPAORrtmnV/5/HtocPw+pQGhhCBBmIGL34eOnbH3t6qVS81PePKQCoYUhQJiBaPM8pAKhhSFAmIFoUlXvPlc1D6lAaGEIEGYgYnS4uZutLxa5//1uqTlMBUILQ4AwA1GXOp79qEAIEAKEGYg2+/Ltc7Zemb+gAqGFIUBgBorO0uJiEt9z58UbFQgtDAFCgBAgECAEiPQUeg608e5Oqeu02617v1QgtDAEiKmYgWhW+E5PDPvM9FUgtDAEiOR1+usL2YfB6pwTmbDR3kG2Xvmx3Pj32d4eqkBoYQgQ06CX149BBUKAECBarLO2dtkpoAIhQAgQUzcDnZ0/d+wfup2fY//595/TY++pap8UxXyGVe2pAqGFIUAkqlekLw6HT4L11rH3h/2yqn3aNPfEcIZ17KkCoYUhQCTqn+dAYc8L+2KesF/m9e+T7JP6DBTbGdaxpwqEFoYA0bYZqMhzgtBJnmHk7ZP6DBTbGdaxpwqEFoYA0YYZqEi/LDuveB8ozjP0PhBaGALElDsCrvHyymM9OJsAAAAASUVORK5CYII="
+SPRITE_DATA["yard_17"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAAC10lEQVR42u3dPWsUURjF8axsGivBRsgbLJJCRBALISAYQiz0E4h2FkbQzkJNswSCAe200EJs/AhRFkQQrGxFFES2SAxYprLJFnbDBHaSOzuzu3Nnf//qzrJ7584zh/McZm5IY2Hh7NQ4WF9vJ+PNzfYU4uSEEoCAQEAgIBAQQEAgIBAQCAggIBAQqksz7w/uv1ss58w/J7foTx9cT8aPX3zgQNDCAALC6GmE7AcqLfdk8PL2r1rmm28/fifjC+f61/nM/Hwy/ruz0/c7Vc5JHAgEBAJCpDRDck/z1PuBT9Dbv1GbTBOSV8rKPel50msImWeUmYkDgYBAQKhDBiqSez5++pKMV1euRHHxN1cWS88rVZgn5LrKykkcCAQEAkIdMlBe0rmnCrx9thZdXhnXPFnPlkLmSecnDgQtDASESDm0HyjkOVBI7kk/B8r7Lizv3qDl1WvuIgcCAYGAgLw0s/Y7Z2WX5UvHT9rb3xrZBbRaLXeRA4GAQEBA7gxUtQWlM1md/l6MAwEEBAJC/TPQ96+7yfj85TlV5kAAAYGAULkM9HBuNjl4vvunUoubmZnt+/ne3uDr7Ha77voR5H23yIGghYGAEGsGiv0C3rx+lYzv3F0rvcfj6JpzIGhhICDEmoFuPeklBxfvTVYewmC15UDQwkBAqEMGSh+k9/GURbE5T8tDFcw9HAhaGAgINaDR6XzO9YONjfbYF11kP5A8VDz3cCBoYSAg1IAo9wNl7ZUOobO97a6XWFsOBC0MBIRIaSwtXVUFcCAQEAgIk0Yz5L3SwcG/Y78zPX0y14nLmnMYa4uFKtSQA0ELAwEhUg79v7CQvthub6XGj3L1y7LmHMbaYs8946ohB4IWBgJCnTNQui9mke6XIRmoyJzDWFuMGagKNeRA0MJAQKhzBirynGAYc3oOVJ0aciBoYSAg1C0DhfTdItnCfqDh5aFR1pADQQsDASFS/gPBHSX7+5fssQAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_17__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAAC2UlEQVR42u3dMWsUQRjG8Tu5XsHGwqSIphER1EIICIpcIRYW6bxPEIOkiKBYHbGJoIVF9BOkTBFI8CAEBKs0FiI20RSJhWWaYHOF3bJCNtnN7t3tzP3+1eyx997s7MPzPuxOSPPo6G9jFKyuriXjTme2gTA5ZwlAQCAgEBAICCAgEBAICAQEEBAICPWlVfQLH75W897qfOPJ2C76+scXyfjx3BsOBC0MICAMn2ae/UBV5Z4snt5aizLffPvxMxnfuHb12PMvTU4m4z/7+8eeU+ecxIFAQCAgBEorT+5pXdg88w/0Dx9Fk2ny5JWqck+6TiM1hzx1hpmZOBAICASEGDJQmdyztf0lGbcf3A3i4l8/m608r9ShTp7rqioncSAQEAgIMWSgoqRzTx3Y2VwJLq+Mqs56xrOlPHXS+YkDQQsDASFQ/tsPlOc5UJ7ck34OVPRdWNG9QfMLi+4iBwIBgYCAorSy9jtnZZf7t08v2j9cHtoFTE1NuYscCAQEAgIKZ6C6TSidyWL6ezEOBBAQCAjxZ6DvOwfJ+PqdCavMgQACAgGhdhno+cTl5ODtwe9aTa7dfnjs51tbn85cc29vz10/gaLvFjkQtDAQEELNQKFfwOLCfDJ+936l8h6Pk9ecA0ELAwEh1AzUedVPDm7OjVcewtnWlgNBCwMBIYYMlD5I7+OpinI1L8pDNcw9HAhaGAgIEdDs9T4X+sLSUnfkky6zH0geKp97OBC0MBAQIiDI/UBZe6VRnt7GBgeCFgYCwjjQnJm5ZxXAgUBAICCMXQZK/6+MLKanr5x6zu7ur0I/XFXNQcwtFOqwhhwIWhgICLFloKy+2O0up8YvC/XLqmoOYm6h555RrSEHghYGAkLMGSjdF7NI98s8GahMzUHMLcQMVIc15EDQwkBAiDkDlXlOMIiangPVZw05ELQwEBBiy0B5+m6ZbGE/0ODy0DDXkANBCwMBIVD+AacWOLgEii9MAAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_17__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAAC5UlEQVR42u3dv2sTYRzH8UbjLjioYCuNTlYEcRAKgiIOJYObi5OjSAaxgyhirAgdKiLFv0FwEyoERBCcXMUfi6bQOjh2N6Lb8Qi59i65JPdcXu/puXD53nPf+/D9fnjuCakdPnp8ZhI8fvQkGT94eH8GcbJPCkBAICAQEAgIICAQEAgIBAQQEAgI5aWe9wvLrxaKufK36U36sztXk/Htp69VIGhhAAFh/NSy7AcqzPeksHbtSyX9zaev35PxmVMn+55/ZG4uGf/a2up7Tpl9kgoEAgIBIVLqWXxP/eCbgS/Q22lWxtNk8StF+Z4wTjiHLHHG6ZlUIBAQCAhV8EDD+J637z4k4yuXL0Rx8zeWFgr3K2WIk+W+ivJJKhAICASEKnigvIS+pwy8fN6Kzq9MKk7a2lKWOKF/UoGghYGAECn/7QfKsg6UxfeE60B534Xl3Ru01Gx6iioQCAgEBOSlnrbfOc27XDq3d9DezurYbqDRaHiKKhAICAQE5PZAZZtQ6Mmq9HsxFQggIBAQqu+BPn/cTsanz8/KsgoEEBAICKXzQMuzx5KDte2fpZrcifn5vp//2NwcOGa32/XUdyHvu0UVCFoYCAixeqDYb+DF+noyvtVqFd7jsXvOVSBoYSAgxOqBrt/rJQdnb06XH8JguVWBoIWBgFAFDxQehPt4imK4mIf4oRL6HhUIWhgICBWg1um8z/WFlZX2xCc9zH4gfmh436MCQQsDAaECRLkfKG2vdBY6GxueeoG5VYGghYGAECm1xcWLsgAVCAQEAsLUeaDwvzLS2F/7vec5f/4eyHXhomKOYm6xUIYcqkDQwkBAiJR63r7Ybq8G47t9z0/rl0XFHMXcYvc9k8qhCgQtDASESEldBwp7XtgX0wj7ZRYPNEzMUcwtRg9UhhyqQNDCQECosgfKsk4QUtQ6UFrMUcwtRg9UhhyqQNDCQEComgfK0neH8Rb2A43OD40zhyoQtDAQECLlH/+aKDUBsh3/AAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_17_r"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACuklEQVR42u3cv2vVUBjGca+ki5Oj0F9QqoOIi4hQEBRx0c1VB0VBEd0U1EK5S7G7Djq4Cf4DVcRSHJxcHEQcityhWnARnFxuBwchRrjxJk3SnCSf73Sgpy/Nm4f3eTj33PZmZ+f3oJksLvbj9fJyv5a/Ya/XAAICAYGAQEAAAYGAQEAgIICAQEAIl6jpD/Dw9rl4ff/Rq86+yFvPD5VS5/GlDRMILAwEhC7QC/k+UDLfJDkwMxOvv29ujtzz8fOXeH308Hwrc1JZuadIHjKBwMJAQJCB8mWaIjmmrDyUpU7ImSlLBor2v9xx/e2f58fmIRMILAwEhK5noLQzmxByTNV1Xqxv1PLy8magtfV38frsmZOl5CETCCwMBISGElWdY5L70+ok9zexTpIs/bly90ntL75IHjKBwMJAQGgBvcvXbupCjbxde5Nrf947QGnnQGmk5SHnQGBhICC0jGhubk4X6sxAFddPZpfTx7LsX8mVw0wgsDAQEJqagbQgfKr+/pcJBAICAUEGQtv49P5rvD5yYtoEAgsDAQE7zECDwUDX/kORzxYnJ6ca8Yx3pqdMILAwEBAan4GePf37HaWr129U6vH4Q7LnJhBYGEBAqCcDpXlzljyEbuaeiw+2TSCwMBAQmk6m/5EoD+1O7kn7LOzghR9BPdfww3ETCCwMBIROZCB5qLrckyUD7SZLS30TCCwMBIQuEOX13derq7oWeI4xgUBAICBgLL2FhVO6ABMIBAQCQteItra+jfzBcPhr7C9PTOwbu6esOk0k5B6WVdMEAgsDAaGh/HMfKM0X+/2VxPreWL8sq06bck8IPayipgkEFgYCQtsyUNIX00j6ZZp/F6nT9AwUWg+rqGkCgYWBgNC2DFTknMA5UJg9dA4EFgYCAkZnoCx+mTevuA8UZg/dBwILAwGh4/wG4ywsqOO2IFoAAAAASUVORK5CYII="
+SPRITE_DATA["yard_17_r__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACqElEQVR42u3csWsTYRzGcSOZnBwdbIdoFhEHRQoFQZEM0kHUMYuDi3VwUFAES8Z26FCk+hd0zCBUEKSTk0sHEZdqhrq4CC7FwQ4OwnlDzlyau+S99z7f6aWkL703D7/ny13SxsHBr2OoJltb/WTd7d6Zyd9w3NsAAYIAQYAgQIAAQYAgQBAgQIAgQAiXZtUv4PWrJ8n65v212r6RL3eLeRa2fLFvAkGFQYBQBxohfx4o7TdpTs3PJ+vv+/tDX/Px85dkfeHc2Sg9qSjvmcSHTCCoMAgQONB4TjOJxxTlQ3n2CdmZ8jhQ8+SbI+9/+HNppA+ZQFBhECDU3YGy7tmE4DFl7/P8RX8mb964DvRu532y7ly/UogPmUBQYRAgxOBAdfaYae6zsPRg5g6UJo8PcSCoMAgQYnOgu/eWncIM2dxYL9x7xnWgPD7EgaDCIECIjGar1XIKEZN2l2uX8rx+dSwPM4GgwiBAqKoDOYLwKfv7XyYQBAgCBA6E2Pj04VuyPr8wZwJBhUGAgCM60GAwcGr/YZJni53OjaE/v7V2IqhrfDx32gSCCoMAofIO9Ojhv+8orW9sltrx+Ev6zE0gqDBAgDAbB8rq5jw+hHp6T/fZoQkEFQYBQtXJ9T8S+dB0vCfrWVj79o+gruv37mUTCCoMAoRaOBAfKs978jjQNFlZ6ZlAUGEQINSBZgi9GxNvt7dNIECAIEAIn8bi4lWnABMIAgQBQu0cKOtZWLt9ZuQv7+19HfmaovapIiGfYVF7mkBQYRAgxOBAWb3Y662m1k9H9mVR+8TkPSGcYRl7mkBQYRAgxOZA6V7MIt2XWf09yT5Vd6DQzrCMPU0gqDAIEGJzoEnuE7gPFOYZug8EFQYBAoY7UJ6+HNdXfB4ozDP0eSCoMAgQas4fzBxIkhNjPQoAAAAASUVORK5CYII="
+SPRITE_DATA["yard_17_r__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACwklEQVR42u3cMWjUYBjGcU/j7qaCrbTqouIiIhQERZwcBAdBXBSclCJiB1GsJyJ0UBxKZ3c3oaWCODm5OIh1khvq4iK4t6KDED+h8ZIm6eVLfv/pG757ubx5eJ+HL7nr7d67fxvi5PGjJ+n6wcP7I/kO290GEBAICAQEAgIICAQEAgIBAQQEAkJzSWK/gOd3LqTr289edfZGzrw8Ukmdp5dWTCCwMBAQukCvye8DhfkmZM/4eLr+trq64Z6Pn7+k62OHD7YyJ1WVe8rkIRMILAwEBBmoWKYpk2OqykN56jQ5M+XJQMmupU3XX/9xfmgeMoHAwkBA6HoGyjqzaUKOqbvOi+WVkdy8ohnozdt36frc2VOV5CETCCwMBIRISerOMeH+rDrh/hjrXAv6kKc/l2/Nj/zGl8lDJhBYGAgILaB39foNXRghy0vFnlUVfQco6xwoi6w85BwILAwEhJaRTE5O6kKLCbPLmeN59s8VymEmEFgYCAixZiAtaD51//7LBAIBgYAgA6FtfHr/NV0fPTlmAoGFgYCATWagwWCga/+hzLPFAxMTUVzjzNg+EwgsDASE6DPQwvzf3yjdnJ6u1ePxh7DnJhBYGEBAGE0GyvLmPHkI3cw9V+6tm0BgYSAgxE6u/0iUh7Ym92Q9Czt08XujrmvtwwkTCCwMBIROZCB5qL7ckycDbSWzs30TCCwMBIQukBT13deLi7rW8BxjAoGAQEDAUHpTU6d1ASYQCAgEhM5loKxnYTt6a0M//PPXzqF7qqoTI03uYVU1TSCwMBAQIiXJ44v9/lywvrvh/tAvq6rTptzThB7WUdMEAgsDASFS/jkHCj0v9MUsQr/M8u8ydWLPQE3rYR01TSCwMBAQ2paB8pwThJQ5w8iqE3sGaloP66hpAoGFgYDQhgyUxy+L5hXvAzWzh94HAgsDAaHj/Abisi4lU/AkLwAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_18"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACq0lEQVR42u3csYsTQRTH8YvcNVZWIkQMSCpRkCssDgRBBL3eRiGF9YGVoHcgayByIAgHV1pYiP+CxWFlZxEERSxOBTEgdjY2Z2Eh7E0j2b3sZHc2n281m2zezr78eO/HMEyn1+sv1cHWVpaPR6Os1G8fjbaX0AyOSQEICASENFlO/QUunD/nX5wz7z98VIGghYGAQEAgIICAQEBIj9LrQLcu9WWtIKvvvuTj8cWzUz9XgaCFAQSEZnmgGL7n696LymPe3dhoVHKfr64f+p7g88/jT4dzfvY0CaHs7O6qQNDCQEBYCA8U+p6TD18d+QE/hzdq79N18SsYj8MvgrWfnTvrKhC0MICAULMHmsX37L1+k4+vXb0ssyoQQEAgICTjgcoS+p5USGWPTux5VhVfBYIWBgLConigGL4nXH96+Xb/yHGK7AdKZY9O7HmWjW8/ELQwEBBaRufBzeuNmlARDxSekeh8oPnjfCBoYSAgtIDGnZFY1ZoQVCAQEAgImLcH2p/8yMf97qmkE2T/kAoELQwEhHZ6oMdPzuQXm/e+NWpy3e7pUvfHOB/I/qF/2A8ELQwEhLZ5oDa9TIzzgVI546eueapAICAQEFL1QLc3/+QXPfmACgQCAgFhQTxQeBHu46mK2WKe8A+pQCAggIAQxQMNBoPgcjD1B8NhJmtQgUBAICAk74FSf4HwrBqoQCAgEBBQkM7a2hVZgAoEAgIBYdFYnky+T73p4OD31HtWVo6XenBVMWPMLRWakEMVCFoYCAiJ0un1+qX6YpZtB+P7pfplVTFjzC1131NXDlUgaGEgILTZA4V98X+E/bKIB5olZoy5peiBmpBDFQhaGAgIbfZAs6wTxIhpHag5OVSBoIWBgNA2D1Sk787iLewHiueH5plDFQhaGAgIifIXVzASd8MMrHgAAAAASUVORK5CYII="
+SPRITE_DATA["yard_18__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACv0lEQVR42u3cv2tTURjG8Ub8A5xEEBR/dBEF6VgQBAloNxGnSBAHByk4CVpEQhARBKHQ0aGDnUQ6iUNxcg+CIkKtgiCIm0Po4uAg3JyhIbnNPbn33Hy+07n5ce65bx7e9+Hw5jT6/d25MtjYeJ2NW61rub77avPNHKrBASEAAYGAkCYHU3+Ac2fP+BWnzMdPn2UgKGEgIBAQCAggIBAQ0iP3PtDjm1cLufGJ5o3aB3fhw7ds3Dt/cuTrMhCUMICAUC0PVJTvCfm+9XJwkbMfaBh3l5crFdz1haWB7wle3+l9Gaz5xfMkhLK6tiYDQQkDAWEmPFDoew4/ervvG/zuXim9TpfFn2DcC98I9n5Wby3JQFDCAAJCyR5oEt+z9e59Nm5euiCyMhBAQCAgJOOB8hL6nlRIpUcn9jqLml8GghIGAsKseKAYvifcf3q4vrnvecbpB0qlRyf2OvPOrx8IShgICDWj8eD65UotaBwPFJ6R6Hyg6eN8IChhICDUgMqdkVjUnhBkIBAQCAiYtgf6+vNXNj599EjSAdI/JANBCQMBoZ4e6MmzY9nFyr0flVpcs7n3/+pv39m77yfG+UD6h/6jHwhKGAgIdfNAdXqYGOcDpXLGT1nrlIFAQCAgpOqBWit/s4vj4gEZCAQEAsKMeKDwIuzjKYrJ5jzkF5KBQEAAASGKB2q328Fle+QXut2OqEEGAgGBgJC8B0r9AcKzaiADgYBAQMCYNBYXL4oCZCAQEAgIM+eB+v3dkR+anz818jPb2zu5blzUnDHWlgpViKEMBCUMBIS6eaBhdbHTeRqM7+eql0XNGWNtqfuesmIoA0EJAwGhzh4orIvDCOvlOB5okjljrC1FD1SFGMpAUMJAQKizB5pknyDGnPaBqhNDGQhKGAgIdfNA49TdSbyFfqB4fmiaMZSBoISBgJAo/wDiniTU11Pn4gAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_18__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACtklEQVR42u3cv2sUQRjG8ZzG3soYBEOMjaIgKYOCIIKmtwpckTpgJWhEPU8UJSgEUopY5H+wCFZaH4IhWvgDBEHsrFW0EDZTeNxubud2Z+/zrWbv9mZn33t434fhZVpT0zMTVXDv7v1sfOvOzUK/fbT2eAL1YJ8QgIBAQEiTydRf4PSpk/7FEfN2e0cGghIGAgIBgYAAAgIBIT0K7wMtnz0hajmZf/MpG/fOHBv4uQwEJQwgINTLA8XwPZ+3Nkuf8+rKSq2C+3x+cdf3BJ9/7L3fXfPTJ0kIZX1jQwaCEgYCwlh4oND3HLr9Ys8P+N69XHmdroofwbgXfhHs/awvL8pAUMIAAkLFHmgY37P18lU2vnjhnMjKQAABgYCQjAcqSuh7UiGVHp3Y6yxrfhkIShgICOPigWL4nnD/6dnrd3ueJ08/UCo9OrHXWXR+/UBQwkBAaBitG1cu1WpBeTxQeEai84FGj/OBoISBgNAAandGYll7QpCBQEAgIGDUHujD12/Z+PiRw0kHSP+QDAQlDASEZnqgB2tHs4vVa19qtbi52dlC98c4H0j/0D/0A0EJAwGhaR6oSS8T43ygVM74qWqdMhAICASEVD3Q0uqv7GJGPCADgYBAQBgTDxRehH08ZTHcnAf9QzIQCAggIETxQO12O7hsD/xBt9sRNchAICAQEJL3QKm/QHhWDWQgEBAICMhJa2HhvChABgIBgYAwdh5oanpwJ/T+1s+B9/z+c6DQg8uaM8baUqEOMZSBoISBgJAok0XrYqfzMBhf/+/9/eplWXPGWFvqvqeqGMpAUMJAQEiUvvtAYc0L62I/wnqZxwMNM2eMtaXogeoQQxkIShgICE32QHn2CULK2gfqN2eMtaXogeoQQxkIShgICE3zQHnq7jDeQj9QPD80yhjKQFDCQEBIlL/x6xTX8ATwjAAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_18_r"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAAClUlEQVR42u3csWsTURwH8EaSxclJxIgVySQK0sGhIAjiYP8E3ZwLrsVAPISKIAiFjg4dipO7Q3FycwiCIg5VFwOuLi7t0C19Q8LlvLt4793nM12T9DW5fPn9flwf19nbf7tCMzwdbhV6/XCYTY+3t7P/8p7P+NoQIASIOHXDH25cv+aMLNnnL19VILQwECAECAFCgECAWIZu7B9g7dOP6fH45tXcx1P14NagknXefDxUgdDCECBaPQM93tyM4gPsrW2czj3B49/H304/y+tXjXrPO7u7lazz82C/1llqkXlIBUILQ4BIbQaqqk/X7U9wPA6fCK797DzaaO0XfH707t/noWf3c+chFQgtDAEitRmI9By8/zA9vnf3dqH5ad48pAKhhSFApDwD1b3nJpY9PSntPSo6D6lAaGEIEG2ZgcL9QHXvuYllT09V77PM/xmr2vtc1TykAqGFIUBEqhPeI9H9gZYvvD/QIvdIrGMGUoEQIASIFrIfKAJNm3tUIAQIAcIMNJv9Pc1xOPk9PR70L6hAaGEIEOTMQGXuD9S2/T1FzdsP1O9fiiI0z19eVoHQwhAgkp2ByuzbjeWePe4tpAIhQAgQZiBY1MMnxyoQWhgChBmI2oV7epqwTu/KRRUILQwBwgxE7SYr55b2t0ajTAVCC0OAaN0MFN6rBlQgBAgBImGd9fU7zgIqEAKEANE23cnk18wnjo7+5v5yr3c29zVVrROjJp/DqtZUgdDCECAi1VldHeT2xSx7ERxv5fbLqtZJae5pwjmsY00VCC0MASK1GSjsi/OE/XJe/y6zTuwzUNPOYR1rqkBoYQgQqc1AZa4TuA7UzHPoOhBaGAIEs2egRfpl0XnFfqBmnkP7gdDCECBa7gSHoBYSPqZ4NgAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_18_r__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACmElEQVR42u3cMWgTURgH8EYqODqJWBBRu4iCdCyIgmRonYo4ZRHngquIhAwigiAUOjpkaDfF0aE4uYeCIkKtTgVXh+Li4Ja+Iccl3F18793vN12T9DW5/Pm+j+vjOsOdtwvE4cHGvZlev7v7bnzc693/L+/5lK8NAUKASNNi+MON69eckTn7/OWrCoQWBgKEACFACBAIEPOwmPoHWNn/MT4e3bxc+niunj/cqGWdZ8P3KhBaGAJEq2egx5ubSXyA4cr6ydwTPH44+nbyWd68juo9b21v17LOz72dRmepaeYhFQgtDAEitxmorj7dtN/B8Sh8Irj2s/VovbVf8Ln+hwrz0FrpPKQCoYUhQOQ2A5GfvY+fxsfdu7dmmp+K5iEVCC0MASLnGajpPTep7OnJae/RrPOQCoQWhgDRlhko3A/U9J6bVPb01PU+q/yfsa69z3XNQyoQWhgCRKI64T0S3R9o/sL7A01zj8QmZiAVCAFCgGgh+4ESENvcowIhQAgQZqDJ7O+Jx/ejX+Pjq0vnVSC0MAQISmagKvcHatv+nlkV7QfqdtcmPn576UxUoXnx6qIKhBaGAJHtDFRl324q9+xxbyEVCAFCgDADwbR6T/+qQGhhCBBmIBoX7umJYZ3Tly6oQGhhCBBmIBp3tHB2bn+r3x+oQGhhCBCtm4HCe9WACoQAIUBkrLO6esdZQAVCgBAgWjcDHR//mfjE8vKV0l8+ODgsfU1d66Qo5nNY15oqEFoYAkQOM1BRXxwMXgbHT0r7ZV3r5DT3xHAOm1hTBUILQ4DIbQYK+2KRsF8W9e8q66Q+A8V2DptYUwVCC0OAyG0GqnKdwHWgOM+h60BoYQgQTJ6BpumXs84r9gPFeQ7tB0ILQ4BouX8YeyCwR6rp0wAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_18_r__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACoklEQVR42u3cv2sTYRgH8EbT3cmfoFZdFAXpWBQEcbD/glvngoOIohijogiCUOgo0qGje4fipHMQFHXQdiq4Oqvolr5Cjrvz7uK9730+0zVJ3yaXL8/zcH253tr6qxna4dbNG6Ve/+jB4/Hxvft3/8t73uNrQ4AQIOLUD384d/aMMzJl7z98VIHQwkCAECAECAECAWIa+rF/gPl3W+Pj0fkTuY+naunC6VrWefn2kwqEFoYA0ekZ6PrychQfYG1+cXfuCR7/Ovq8+1lePG/Ve15ZXa1lne3N9UZnqSLzkAqEFoYAkdoMVFefbtr34HgUPhFc+1lZWuzsF7x/sPHv89DDq7nzkAqEFoYAkdoMRHo2X78ZH1+5fLHU/JQ1D6lAaGEIECnPQE3vuYllT09Ke4/KzkMqEFoYAkRXZqBwP1DTe25i2dNT1/us8n/GuvY+1zUPqUBoYQgQkeqF90h0f6DpC+8PVOQeiU3MQCoQAoQA0UH2A0WgbXOPCoQAIUCYgSazv6c9vux8Gx+fOnJQBUILQ4AgZwaqcn+gru3vKStrP9DJubkoQvPk2VEVCC0MASLZGajKvt1Y7tnj3kIqEAKEAGEGgqKu3fmpAqGFIUCYgWhcuKenDevMHj+sAqGFIUCYgWjczsy+qf2twWCoAqGFIUB0bgYK71UDKhAChACRsN7CwiVnARUIAUKA6NwMdODQsYlP7O39yP3lX79nc19T1zoxavM5rGtNFQgtDAEiUv0ifXE4fBoc3574+rBf1rVOSnNPG85hE2uqQGhhCBCR+us6UNjzwr6YJeyXWf27yjqxz0BtO4dNrKkCoYUhQKQ2AxW5ThCqcg0ja53YZ6C2ncMm1lSB0MIQIFKYgYr0y7Lziv1A7TyH9gOhhSFAdNwfYLQYI3V+414AAAAASUVORK5CYII="
+SPRITE_DATA["yard_19"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACnklEQVR42u3bsWsTYRzG8UTSwU4OLrVClg6Ck46lglicKoKzkM3FyVGsQogEHJ1c/C+ETKUuFgQHt4KLm6WLg5MO7eCWvIPxcs3de/e++XynO8g9d+/Lw+95OC7dfn+r0wT7+8Pp8Xg8LHXt51svO2gHl2wBGAgMhDTppfjQGxtXZyfv9mbHr4+KL361U/wbOv/n6cQEgggDA0EHahp9pVEdEwgiDAyEVelA9w/fVnPnj7/qXZm+EkXHBIIIAwMh5w5UWe8J+HLvyuxkrPckpWMCQYSBgZBxBwp7z80/exe+wfHlSb0r0Ffi6/geCCIMDITMOtAyvefg8NNMZ/dO8yvTV6LomEAQYWAg5NCByhL2nlagr8TRMYEgwsBAWMEOVEfvCd8/Hew+03sS0jGBIMLAQEi1A8373nnedzzXHhSLHncmza9MX4miYwJBhIGBkGoHatsDLfVOSF+Jo2MCQYSBgaAD/ZNvR1+nxzd2bte7An0lvo7/hUGEgYGQQQd63/swPXly/rBVD7e5ef3iF+srUXRMIIgwMBBS7UBZrUZfiaNjAkGEgYGQQQd6/OJ8erI+0nvolNMxgSDCwEBItQOFJ+F3PFVRh+ZC6CtRdEwgiDAwEFLtQIPBoNQFo9GwvavRV+LomEAQYWAgZNCBUnzo09OfwUlw/Oh7NTegYwJBhIGBkDvd7e27dgEmEBgIDIRVo3dy8qPwR2dnvwt/s7a2XurGVWnW8Wyp0IY9NIEgwsBASJRuv79VKheHwzfB8fNSeVmVZh3PlnrvaWoPTSCIMDAQcu5AYS7OI8zLRTrQMpp1PFuKHagNe2gCQYSBgZBzB1rmPUEdmt4DtWcPTSCIMDAQcutAi+TuMt3C90D19aGYe2gCQYSBgZAofwEfmGecLmBQRwAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_19__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACoElEQVR42u3bMWgTURzH8VS66OTgElcpCA6Cg0OpIJYMUhHEMZDNpUsXBxGEEBdXFxfnDg4uQibpZF0c3ApCcc7SxSFk6eB2fUNjcubu3b2Xz3d6V5Jf7j1+/H8/juvGdDrrNMHh4edi3e8/L/XdP/1PHbSDK44ADAQGQppspnjT3e6Ni4sPexfrt8eLv/xmZ/Fn6Pyb/bEJBBEGBoIO1DT6SqM6JhBEGBgI69KBDiZHlfzw/bp3pq9E0TGBIMLAQMi5A1XVe0J+PLperPt6T1o6JhBEGBgIGXegsPfcme399w+cXB3XuwN9Jb6O94EgwsBAyKwDrdJ7vh59K9a93QfN70xfiaJjAkGEgYGQQwcqS9h7WoG+EkfHBIIIAwNhDTtQHb0nfP70vrur9ySkYwJBhIGBkGoHmve+87z3eG4+WSx60hk3vzN9JYqOCQQRBgZCqh2obTe00jMhfSWOjgkEEQYGgg50Kb+Ofxbr2zv36t2BvhJfx/+FQYSBgZBBB/q4+aW4eHH+tFU31+s9vvTv3+++1FdaomMCQYSBgZBqB8pqN/pKHB0TCCIMDIQMOlD/9XlxcW2k99App2MCQYSBgZBqBwovwvd4qqIOzaXQV6LomEAQYWAgpNqBBoNBqS+MRsP27kZfiaNjAkGEgYGQQQdK8aYnk7PgIlg/+13ND9AxgSDCwEDInY3t7YdOASYQGAgMhLXrQNPpbOGHtrZuLfzM6Wm5ZwxVadZxb6nQhjM0gSDCwEDIrQPNy8Xh8F2wflUqL6vSrOPeUu89TZ2hCQQRBgZCzh0ozMV5hHm5TAdaRbOOe0uxA7XhDE0giDAwEHLuQKs8J6hD03Og9pyhCQQRBgZCbh1omdxdpVt4H6i+PhTzDE0giDAwEBLlLxCAd5Snm6EXAAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_19__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACqklEQVR42u3bsWoUURjF8V1dC60shLA2IdgIdjZCSEAUq6hgLWxnoy8gSshmRfAFtPEtlK1Em6Sy0CpgY53Gws7CiHabW2TcmezMnbl3f/9qBnbO3DscvnMYZvsrw9VeG7zYfTk73t55Xunarzd2e+gGZzwCMBAYCGkySHHRw+Gl45M3W0Gx2p9/8fZGiYJG5788nppAEGFgIOhAbaOvtKpjAkGEgYGwLB3o3t7reu786WezO9NXouiYQBBhYCDk3IFq6z0Bn29dPD7Z0XuS0jGBIMLAQMi4A4W959qvrVPf4OD8tNkd6CvxdXwPBBEGBkJmHWiR3vPh497s+M7tzfZ3pq9E0TGBIMLAQMihA1Ul7D2dQF+Jo2MCQYSBgbCEHaiJ3hO+f3q/+UTvSUjHBIIIAwMh1Q5U9L1z0Xc8l+/OFz3oTdvfmb4SRccEgggDAyHVDtS1BS30TkhfiaNjAkGEgYGgA53It/0vs+OrG9eb3YG+El/H/8IgwsBAyKADvR28m508OrrfqcVdWVs7/cX6ShQdEwgiDAyEVDtQVrvRV+LomEAQYWAgZNCBHj47mp1cmOg9dKrpmEAQYWAgpNqBwpPwO566aEKzFPpKFB0TCCIMDIRUO9BoNKp0wWQy7u5u9JU4OiYQRBgYCBl0oBQXfXj4IzgJjh98r+cGdEwgiDAwEHKnv75+01OACQQGAgNh6TrQynB17o/O9n/P/c2fv+cq3bguzSbWlgpdeIYmEEQYGAiJMqiai+Pxq+D46Ym/L8rLujSbWFvqvaetZ2gCQYSBgZAohe+BwswLc7GIMC/LdKBFNJtYW4odqAvP0ASCCAMDIecOVOY9QUhd74GKNJtYW4odqAvP0ASCCAMDIbcOVCZ3F+kWvgdqrg/FfIYmEEQYGAiJ8g+P7moJRwpxhAAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_19_r"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACsUlEQVR42u3br28TcRzGcbp0AgwTmBqGQBBwc4yRkC2oGfgnSEAhECQLzSWwBIFAYTCEPwBBGIJliikEywQJhgTBqJnBDDEBrj2SLnfH3ffb+/F6q2t2/ay5Pvk871yuvZ+3Xp1CPbi696TQ+Rsbyfh4czOZyWee87VBgCBAaCb9weDc5NWL9ex3PN7NPufRijl559zbmhzv2UBQYYAAIRK9P3ffTV4NzvKY2HNGv8aHF97fL/TluQ8EFQYBAgI4EI+JM6ciB/q0ulBJILbXin0GGwgqDAKEVjsQjwk3p4QD3dx5HjQceXzIBoIKgwChFQ6Ufh6Ix8SZk3oeKIQDXfm9/t/h+HJ6K9OHbCCoMAgQWudAPCbOnIgOtL3zcfLeteuV+JANBBUGAUKrHYjHhJszIwf6Z04OH+JAUGEQILTagfwuLP6cgs8DFX0GKI8D5fEhDgQVBgFCZxyIx8SZE9iBbCCoMAgQUMKBeEy4OTkcqG7eYwNBgCBAaJ0D+V1Y/Dk5ngcq40Bfdz+Pjy+tLNlAUGEQICDLgXhMnDkpB7q2/2zqKZdfP6iVA73sv7WBoMIgQOiGA/GYcHM4EFQYIECYvQP5XVj8OanngZriQEfDNzYQVBgECO11IB4TZ04OB5q7s1qr0Jz/8N0GggqDAKEbDsRjws3J4UAxGQ4TGwgqDAKELtAfjQ5TfXyY/Y7b36r5z+bYQIAAQYAwO3rLyzdcBdhAECAIELpG/+Dgx9Q/HB8fZb55fv5M5jlVzWkidb6GVc20gaDCIEBoKL3FxYuZvZgkT1PHDzP7sqo5bfKeOlzDEDNtIKgwCBDa5kDpXjyJdF+e1N9l5jTdgep2DUPMtIGgwiBAaJsDlblP4D5QPa+h+0BQYRAgYLoD5enLor7ieaB6XkPPA0GFQYDQcf4CGobMBc8FWAkAAAAASUVORK5CYII="
+SPRITE_DATA["yard_19_r__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACqklEQVR42u3bIWwTURzHcbrUoIbA1GDIEgIOOUZCtqBmIAjEPAkYDAJD0wSDmMFgMISkEgRhBjLFFIIEQUKyLEFRM4PYJsG1J9rcO3rv9fru81W3rP2vuf3y/31zee38vvPmHJrB6vB+pdcPh+/G1zs79xbymVf82yBAECAsJ91e7+Lkp1fb5e94flD+mmcb5oTOebQ3vjy1gaDCAAFCKjp/H36c/NRb5TGp54z+TBxod6vSP89zIKgwCBAQwYF4TJo5NTnQ180LtQTiZa/aZ7CBoMIgQMjagXhMvDlzONDj0X7UcIT4kA0EFQYBQhYOVDwPxGPSzCmeB4rgQNfOtv87HD/O75X6kA0EFQYBQnYOxGPSzEnoQJ/3v4yvb2/drMWHbCCoMAgQsnYgHhNvzoIcqEiID3EgqDAIELJ2IN8LSz+n4nmgqmeAQhwoxIc4EFQYBAitcSAek2ZOZAeygaDCIEDAHA7EY+LNCXCgpnmPDQQBggAhOwfyvbD0cwLOA83jQD8Pvo2vr2xct4GgwiBAQJkD8Zg0cwoOdOP77tSXXH37pFEO9Lr7wQaCCoMAoR0OxGPizeFAUGGAAGHxDuR7YennFM4DLYsDnfbf20BQYRAg5OtAPCbNnAAHWnmw2ajQXPr0ywaCCoMAoR0OxGPizQlwoJT0+wMbCCoMAoQ20B2Njgt9fFz+jrtH9fxlc2wgQIAgQFgcnfX1W+4CbCAIEAQIrXOgk5Ozqb9YW7tc+ubDw/JnHnXNWUaafA/rmmkDQYVBgJCDA83qxcHgReH6aWlf1jUnJ+9pwj2MMdMGggqDACE3Byr24iyKfTmrv+eZs+wO1LR7GGOmDQQVBgFCbg40z3MCz4GaeQ89B4IKgwAB0x0opC+r+orzQM28h84DQYVBgNBy/gFCdNxQK2vHOwAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_19_r__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAACtklEQVR42u3bv2sTYRzHcVPj4KSDoFl0FZ10rC1IxakI+k8I6uogSNuICA6uuriIf4CI2kVxapc6CA6Ci+Bkli4uOojULX2EhHvO3PPkfrze04Vevg2XD9/Pm+PS+3712QHUg3M7G6XOv3/vwfh4bePuXD7zgq8NAgQBQjPpDwbH9l89WY0o3u3ic9aWzImdc3PTBoIKAwQI+ent3Xiz/2pwhMfknjP6MT488fJWqS/PfSCoMAgQkMCBeEyeORU50IeVo5UE4vVyuc9gA0GFQYDQagfiMenmzOBAV7YeJw1HjA/ZQFBhECC0woHC54F4TJ45wfNAKRzo7K/V/w7H58ObhT5kA0GFQYDQOgfiMXnmZHSgd++3xseXLy1X4kM2EFQYBAitdiAek27OnBwoJMaHOBBUGAQIrXYgvwvLP6fk80BlnwGKcaAYH+JAUGEQIHTGgXhMnjmJHcgGggqDAAEzOBCPSTcnwoHq5j02EAQIAoTWOZDfheWfE/E80CwO9GX74/j49NJ5GwgqDAIEFDkQj8kzJ3CgC58eTTzlzPPbtXKgp/1XNhBUGAQI3XAgHpNuDgeCCgMECPN3IL8Lyz8neB6oKQ70c/2FDQQVBgFCex2Ix+SZE+FAC9dXahWak2+/2UBQYRAgdMOBeEy6OREOlJP19aENBBUGAUIX6I9Gu0Ef7xa/49rXav6zOTYQIEAQIMyP3uLiRVcBNhAECAKEzjnQ8cGpiX842Ptd+OY/e4cKz6lqThOp8zWsaqYNBBUGAUJD6cf04nD4MDi+M/H8sC+rmtMm76nDNUwx0waCCoMAoaH8cx8o7LywF6cR9uW0/p5lTtMdqG7XMMVMGwgqDAKEtjlQzH2CkFnuYUyb03QHqts1TDHTBoIKgwChDQ4U05dlfcXzQPW8hp4HggqDAKHj/AXZkcyfTeGUsgAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_20"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADHklEQVR42u2aMUgcQRSG98JJIDZJSBG44IkYsPGQI5ViECSFIGKhlU2qlIEUQojNIhgCKQIp06eyERE8EEGwDYd4jWBj4UGKkKSJIKZItxnhhp1xZrx5u99X7R27s7tzP+99zE2lXh9N+sHaWpodb2ykVtdOTT1PIA7uMAVAgIAAgUyq0l/g+PiIX/GWaTQmqEBACwMCBAQICBAAAQICBPKwXgf6+Omzlxv//vGT2acCAQECIEAQtQP58h6V+48eeh9zc/Cy5/fLf+7yS1OBgAABAQIwciDVe7pP5258g9rpbtAX0HkPUIGAAAEBAjB1IBfv2ds/zI5fzE5H9ZKqJ7msCfkahwoEQICAAEFcDmSL6j0xMDb7q+f3J/sPvHgPUIGAAAEBgvI6UAjvUdefVt+89uI9Jk6jW8sx8R7WhKhAQICAAIFsB9Ltd9bt43k5ZDBq4D1Atqie5LIm5GucIu3dpgIBAQICBFIdKLYHclkTsvWYTY3HmKwtXTtn+zEVCIAAAQECHChpt9vZcbPZLPwk2v6/pnMs1cmkrAlRgYAAAQECqQ603Nz634Pbi1E9XK32JP+kV/P553zZ6fm17V4iHbo1IRPvMRnH1sNUQrsUFQgIEBAgkOpApXhLnSdp3MjIqzTj2HqPC0b3Cvw/HRUICBAQIJDqQCvv/mYfFpdK9va2rmMwzljix6s6yjjjGo8xcazOwvfccVyupQIBLQwIEEh1IPWDuo/HFyHGLJtXdTx5VbL9zcszrJxRgYAWBgQIxFNptQ6sLlhfT/v+0MPDI9nx1/dVfsUbMD7f24c6O89yr1XXDqlAQAsDAgRCES8Qaj8GcxqNCS/zSQUCWhgQIBBKZXJyhlkAKhAQICBAUDaq3e557klXVxe55wwM3LO6sa8xQzybFGKYQyoQ0MKAAIFQKvX6qFVfTNMPyvFbq37pa8wQzybde/o1h1QgoIUBAYIiO5DaF3Wo/dLEgVzGDPFsEh0ohjmkAgEtDAgQFNmBXNYJQozJOlA8c0gFAloYECAomgOZ9F0Xt2A/UDgfus05pAIBLQwIEAjlH2oAIBUqaf4mAAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_20__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADE0lEQVR42u3bsWsTYRjH8VQKDi4qDoIgRSl0aSjBqSAopYhYpKCdsrjUxX9AnEoH8W9w71QEKRUrUiy4SpBmEYLgIrg5hSI4uKWvkCPv9e7ae5PPd7qE3Jv33vx4ni9v3071+0eNs2Br683gut1+lOve9fVnDdSDc5YAAgQBQppMp/4Ah4df/YqnTLO5oAJBC4MAQYAgQIAAQYCQHrn3gd59+GTVoAJBgCBAmAgHqsJ7Ll65XPqY2xf+DH1/rX/eL60CQYAgQECUA4Xe83P2/om/4FrvfaUPkOU9UIEgQBAgINaBinjPx/3Pg+vlpdu1esjQk4rsCZU1jgoECBAECPVyoLyE3lMH5pZ+D33/2/6lUrwHKhAECAKEyXWgKrwn3H96cO9uKd4T4zRZezkx3mNPSAWCAEGAkLYDZZ13zjrH8+R6xKgVnwHKS+hJRfaEyhpnnM5uq0AQIAgQUnWguk2oyJ5QXo/ZzvCYmL2l/z6zc1UFAgQIAgQO1Oh0OoPrVqs19ouY9+9rWY4VOlkqe0IqEAQIAoRUHWit9fa4B3dWazW55eXh/5s2M3Pj+MXTldEDvd4d+nbes0RZZO0JxXhPzDh5PSykapdSgSBAECCk6kAT8ZRZnpThRlFelTFOXu8pQtR3Vfx3OhUIAgQBQqoO1H7xd/Bi9fGEPX1e14kYZ65Rjld1g3HmMzwmxrG6D3+NHKfIvSoQtDAIEFJ1oPBFeI6nLKoYc9K8qluSVzV2vpQyh/YPFQhaGAQIyTO1t3eQ64bNzY0zn3R4Hmjr5bRf8QTMrwz3oe7urZH3hnuHKhC0MAgQEiV5gQj7MeJpNhdKWU8VCFoYBAiJMrW4eMcqQAWCAEGAMHEO1O8fjfzQ7OzNkZ/p9b7n+uKyxqxibqlQhzVUgaCFQYAwbg6U1Rc3Nl4F189z9cuyxqxibql7z1mtoQoELQwChHF2oLAvZhH2yxgHKjJmFXNL0YHqsIYqELQwCBDG2YGK7BNUMaZ9oPqsoQoELQwChHFzoJi+W8QtnAeqzodOcw1VIGhhECAkyj9uMC3fd3FcvwAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_20__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADKUlEQVR42u2aMWgUQRSG9+JJChsjgRgC5hIR0uQIh1UgoBwWgUNSJFUaK0HEXpSQS0SxFxHSW6WREEhAAgFbOSTXCDZpAilCtLEQFe3WJ+ywM9mZ3Lzb76vmltm3s7M/7/28m8rI6HjSC56tPU/HK6tPne5t3m4mEAcDbAEgIEBAoJOq9hc4OPjEVzxn6vUZMhBQwgABAQICBASAgAABgT6c+0CvXr/x8uBvJ6fsPhkIEBAAAoKoPZAv3yO5PHzFe8zNSz8yry99H+RLk4EAAQECArDyQNL3HN2YP/MDxr7sBH0Bk+8BMhAgIEBAALYeqIjveb/3IR3fac5F9ZLSJxXpCfmKQwYCQECAgCAuD+SK9D0xMNX8mnn9896QF98DZCBAQICAoLweKITvkf2nRw8fePE9Np7G1Mux8T30hMhAgIAAAYFuD2Q672w6x3PvmkXUwGeAXJE+qUhPyFecfjq7TQYCBAQICLR6oNgWVKQn5OpjNg0+xqa39N+cratkIAAEBAgI8EBJp9NJx41Go+830fX/NZPHkp5MS0+IDAQICBAQaPVAS413/2pwZyGqxV2fmMifdL+VP2djO/Oy61kiE6aekI3vsYnj6sMkob0UGQgQECAg0OqBSvGWJp9k8EZWvsoQx9X3FMHqWYH/pyMDAQICBARaPdDyk1/pj4XFkr29q9exiDOV+PFVXRFn2uBjbDxW9+5xbpwi95KBgBIGCAi0eiD5Q57j8UWImGXzVV1PvirZ+uhlDcuHZCCghAECAvVUdnf3nW5YX2/3fNG12mQ6fvuiylc8A9OtbD/U3b6Ze6/sHZKBgBIGCAiUot5AyHoM9tTrM172kwwElDBAQKCUyuzsLXYByECAgAABQek80MjoeO6kC5WfuXN+/7no9GBfMUOsTQsx7CEZCChhgIBAKVXXuthuvxTjx5nzTfXSV8wQa9Pue3q1h2QgoIQBAgKlGPtAsubJumhC1ksbD1QkZoi1afRAMewhGQgoYYCAoJ89kE2fQOKrD2SKGWJtGj1QDHtIBgJKGCAg6DcPZFN3i3gLzgOF80PnuYdkIKCEAQICpfwFEV0iiJQx/9gAAAAASUVORK5CYII="
+SPRITE_DATA["yard_20_r"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAAC7UlEQVR42u3aMWjUYBjG8Z5cEXRRcRAqdlFw6VEOp4IgFAehuHU5F+ngKDgIYqEcSEVwEBzdnbpIKThIl0o3KdIugiA3WHBzUpA6uIVU7iNJk9wlud9/+i5N3oSvD+/z8CatXm9lCtVgd3cn0/mrq/1ovb7eH8szn/JvAwGBgFBP2vEf+/uf7ciI6XTmdSCwMICAQEAgIBAQQEAYBW1b0AxevnpdSJ3Hjx7qQGBhICDIQMjFxtk/Q48v/zpdSP1zFy+UmqXS5CEdCCwMBAQZCCfJRs9KvtfhtTul5iEdCCwMBAQZqDm5JM+cJjT7qQIftj9G69uLNzPlp1Ae0oHAwkBAkIHkof+5vvhz6PEv2+drl4d0ILAwEBBkoGZmnTx5KOvs51g2GmR75qK+fS4qD+lAYGEgIMhA488uRc1s8sxpQrOfcTHz9X20vn8lxQWx89PkMB0ILAwEBBmofoTySuj4RiAblZ17ypj96EAgIBAQZKB6EJ/9pMkoRb23qjt7e3vRutvt6kBgYSAgYEQZqKj3VmlmLfFzQnkoz8wm87UPlpLPefo3Ws7MXK6FaJa773QgsDAQEGSgE+aGNDObou4beoeVKqPEebNVTB0dCCAgEBAqm4EO7v6I1nOblzIVjV+bKhsF6h+rkyOvHLtXnrwywVknzr3Y7EoHAgsDAaEJGSiYOTY/lZoVDqZKmK80KK/Ev+mpQh0dCAQEAkIDaPV6K9GPt8+TX43NLQ3PQwdbN+zmCYjPVAaDb2N/nrW1vg4EFgYCwiTQDvlxiE5nPtHLoQMBBAQCQsVpLSzcsgvQgUBAICBMGu3Dw+9D/3B09Dvx4unpM4nnFFWnjlR5D4uqqQOBhYGAUFNas7NXE32x338RWz9J9Mui6jQp91RhD8uoqQOBhYGA0LQMFPfFEHG/DPl3njp1z0BV28MyaupAYGEgIDQtA+WZE5gDVXMPzYHAwkBAwPAMlMYvs+YV3wNVcw99DwQWBgLChPMP9cgcB178lY0AAAAASUVORK5CYII="
+SPRITE_DATA["yard_20_r__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAAC9UlEQVR42u3bsWsTYRjH8VYCDi4qDoLgIgWXhhKcCoJSiojFRboki3RwdhARh1IQxH/Axc6diiClIiKlg6sUaRahKF0EN6cggoNbfCt5ubveXXN3+XynS3r3Jrz98TxfnrtMd7srU6gG6+svM52/sfF6eNzr3RvLdz7l3wYBggChnrTCF/v7n+3ICdNuz6lA0MIAAYIAQYAgQIAA4SRo2YJm8Pb9biHr3Ll1UwWCFgYBAgdCLjbP/B75/vLgdCHrn71wvlSXSuNDKhC0MAgQOBCO40bPSv6s7zO3c/jQu0QfUoGghUGAwIGa4yV55jSx2U8V+LDzcXi8uHA9kz/FfEgFghYGAQIH4kP/c3Xh58j3v+ycq50PqUDQwiBA4EDNdJ08PpR19nPEjQ6zfeeinn0uyodUIGhhECBwoPG7S1EzmzxzmtjsZ1xcOvh3D+v+5RQXBOen8TAVCFoYBAgcqH7EfCX2/mbEjcr2njJmPyoQBAgCBA5UD8LZTxpHKeq+Vd3Z29sbHnc6HRUIWhgECDghByrqvlWaWUt4TsyH8sxsMl/7YCn5nKd/hoeLi6N/x/7w0eNKhWa580YFghYGAQIHOqY3pJnZFPW5sXtYqRwl5NV2MeuoQIAAQYBQWQfq3/0xPJ7duphp0fDaVG4UWf/IOjl85chn5fGVCXadkF4wu1KBoIVBgNAEB4o6x9anUl2hP1XCfKVBvhI+01OFdVQgCBAECA1guttdGb7YeJ58a2x2abQP9bev2c1jEM5UDg+/jf37rK6uqUDQwiBAmARasX4co92eS+zlUIEAAYIAoeJMz8/fsAtQgSBAECBMnAMNBr9G/mFm5krixQcHXxPPKWqdOlLlPSxqTRUIWhgECE1woFhfXFt7ERw/SeyXRa3TJO+pwh6WsaYKBC0MAoSmOVDYF2OE/TLWv/OsU3cHqtoelrGmCgQtDAKEpjlQnjmBOVA199AcCFoYBAgY7UBp+mVWX/E8UDX30PNA0MIgQJhw/gJDAykAbYodEQAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_20_r__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAAC+ElEQVR42u3aMWjUYBjG8Z6eOLioCCqCUkRw6VEOp4IglA5CcetyLtJBEHEXxVopiruI4O7URUrBQQ4HVynSLoIgXQQ3JwdR0S18J/dxSZP0ktzvP32XJm/C14f3eXiTVq+3PIVq0H/Xz3T+2qPHyfrBw/tjeeYD/m0gIBAQ6kk7/LG9/dGO7DOdzqwOBBYGEBAICAQEAgIICPtB2xY0g2fPXxRS587tWzoQWBgICDIQcrF+5OfQ40s/DhdS/+iJ46VmqTR5SAcCCwMBQQbCXrLRWsn3+nrhaql5SAcCCwMBQQZqTi7JM6eJzX6qwNv++2S9MH85U36K5SEdCCwMBAQZSB76n4vz34ce/9Q/Vrs8pAOBhYGAIAM1M+vkyUNZZz8D2Wg32zMX9e1zUXlIBwILAwFBBhp/dilqZpNnThOb/YyLM5/fJOsbZ1NcEJyfJofpQGBhICDIQPUjlldix9cj2ajs3FPG7EcHAgGBgCAD1YNw9pMmoxT13qrubG1tJetut6sDgYWBgIB9ykBFvbdKM2sJz4nloTwzm8zX3lwcfc6938ny/PR0LUSz1H2tA4GFgYAgA+0xN6SZ2RR139g7rFQZJeTlZjF1dCCAgEBAqGwG2rn2LVnPbJzKVDS8NlU2itQfqJMjrwzcK09emeCsE3I9mF3pQGBhICA0IQNFM8fGh1Kzws5UCfOVBuWV8JueKtTRgUBAICA0gFavt5z8ePVk9KuxmcXheWhn85Ld3APhTGV398vYn2dlZVUHAgsDAWESaMf8OEanMzvSy6EDAQQEAkLFac3NXbEL0IFAQCAgTFwGOnn63NA/HGz9Gnnxn7+HRp5TVJ06UuU9LKqmDgQWBgJCTWmn8cXV1afB+u7Q80O/LKpOk3JPFfawjJo6EFgYCAg1ZWAOFHpe6IsxQr+M+XeeOnXPQFXbwzJq6kBgYSAgNC0DpZkThOSZYcTq1D0DVW0Py6ipA4GFgYDQhAyUxi+z5hXfA1VzD30PBBYGAsKE8w/Ynx5BUacpMwAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_21"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADK0lEQVR42u2dz2sTQRTHs5qiRBALiQiVbA8K4o+DHlRiA4IovXoSelTxJoInoQhLoeBJtF79B/wPQkUQrAc95CRaFCFdLAgW6qUB6UFvsyNk2J39/aafz2kSNi8vky/vfZmdTDzfP9GogsXFQI2XlwOr145G3xpQD/YxBYCAAAGBTJoSk+7cPKfGre4RvsWSGYe/qUBACwMEBAgIEBAAAgIEBPKwXgcq4j6U7b2wJIyHYew1rQtd4mSMQwUCWhggIHDZA+m+Z/3y2dyT0OPPzp7Mxevo/Xtu7p0ar631U/uAjbCtxn53K32ch6ejOE8/V56P9fy0D1OBgBYGCAik45n2RA+OHYjGLz+lfoP5u/Geaf7nH6uYO+cPqvGvZ72JfsKWjeeRD/Af9NPHMfgbne6NyH+Eq2Hl+djOj74fiwoEtDBAQOCCB8rie16/iXrk9Wv90jyQlD3Ruu8xYfJDdYM90UALAwQEDpDpd2G674F0vsd0vRQ/RAUCBAQICPaKByrC9+jrT7ZrQtJ9j3Q/RAUCBAQICITifbl0plYJJfFAEu+F6dzf2lbjF+1pcflzLwxoYYCAwAFqd0aiS2tCJiT6HioQICBAQIAHiufj9o4aX5w+VMkH41yfcuJQgYAWBggIpHqgU6+uqAfrt97XKrmZmeMTn//aiD8Lx9S/9TN1OsNhah+gn6mzuuKnjiMyH84HAloYICCQj/d3dC93D5TXOtCd/Z3JHuho5IH0/UB1PlPHpXzYDwS0MEBA4IIHWli4rR48/v5BtAeCcsADAS0MEBA4QNPkXfIiU8x2h2+ICgQICAABQRF4g8FbqxcsLQWVJ806ULWwDgS0MEBA4ABN6R9A78dABQIEBAgIICFer3eVWQAqECAgQECw12hubv6IvWh3dxx7zdRUy+qN84pZRG5SqMMcUoGAFgYICITy3//GJ+mLQfBEGz+y6pd5xSwiN+m+p6o5pAIBLQwQELjsgfS+aELvl0k8UJaYReQm0QPVYQ6pQEALAwQELnugLOsERcRkHag+c0gFAloYICBwzQMl6btZvAX7gYrzQ2XOIRUIaGGAgEAo/wBt+m99qqv1oQAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_21__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADHklEQVR42u2dPWhTURiGc2uGUkEsJI7JIAXxZxH/CA1Ii9JVHIRmU+smgpOLEDp1Em3Xrh27h4pSaAWV0qlosRTsXQ1UhES3djv3CD0k5/6e7/R5ppOQfDn35OV7X05Ob4Ne72+pCFZWVtW41Xpo9d6xsdESuMEISwAICBAQyKQscdLVB9eiPFQ7z7eYM/3wNx0IsDBAQICAAAEBICBAQCAP632gtH6HmptrqXG//y/1C+tvh4Ov5XqNOgnr0IEACwMEBD5nID337N65mvokLn3eiZ2HTF6u+/fk5IYab242Y+eAg7CixvVaN36dl5ejOm++FT4f6/WpnKMDARYGCAikE5jORIdTN9S4s7wT+wNmng7OTLWPW1Y1662bavzrbePEPGHLwbsoB9RfNOPXMeSb/673fpQ/wrWw8PnYro9+HosOBFgYICDwIQMlyT3vP0QeeW+6mVsGknImWs89Jkx5yDU4Ew1YGCAg8IBEfxem5x6Il3tMr5eSh+hAgIAAAcFpyUBZ5B59/8l2T0h67pGeh+hAgIAAAYFQgu+3r7iVIYbIQBJ/C9N53j1U46XKuLj581sYYGGAgMADnLtHok97QiYk5h46ECAgQEBABhrM18OeGt8aP1vIhXFfn3zq0IEACwMEBEIJjn4+Uw92H31yKgM9OVM98fkfF6J74ZS6f6z8W7+nTrW7HTsH6PfUWVusx64jcj7cHwiwMEBAQAYqPAPp54FcvqeOT/PhPBBgYYCAwIcMNDv7WD14vf9FdAaCfCADARYGCAg8oGzKLmmRqGalyjdEBwIEBICAIAuCTmfd6g3z8+3CJ80+ULGwDwRYGCAg8ICy9AvQ/RjoQICAAAEBDEnQaNxlFYAOBAgIEBCcugxk+r/xOhMTFwe+Zm9v3+qD06qZxdyk4MIa0oEACwMEBL5lIJMvttsL2viVlV+mVTOLuUnPPUWtIR0IsDBAQOBzBtJ90YTul8NkoCQ1s5ibxAzkwhrSgQALAwQEPmegJPsEWdRkH8idNaQDARYGCAh8y0DD+G6SbMF5oOzyUJ5rSAcCLAwQEAjlGAekf9n8YtKeAAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_21__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADQElEQVR42u2dPWsUURSGd8zaxA8M7MaPYtZgI340FkbWLAREsbUSUqrYiWAlSHCNCFZBTesf8B8sESFgLLTYSjQIQjKFCAZioWkkxG7mFHOZubPzdW6ep7oJs2fP3n055+XM5MY7erzTqIKnT56F6/nHj6xe+/PHegPqwT62ABAQICDQSVNj0u0b58P1uH+Eb7FktoPfVCCghQECAgQECAgAAQECAn14tvfCirgPdezESavrd6YPhWvTHGh7GCTGGb/gJ15DnJjXMgcCWhggINBPqnth0vesXTqXexIyvq0fMvVy2b9nZt6H69XVXmYfsBG0wnXH38we58GZKM7il8rzsd6f1mEqENDCAAGBdoxzoBX/YLgevP6c+Q2u30n2TLPBH6uYcg7060U31k/YsvEy8gGd+73scQz+RuJfi/xHsBxUno/t/sjnsahAQAsDBAQueKBRfM/bd1GPvHqlV5oH0vJMtPQ9Jkx+qG5wLwxoYYCAwAFG+rsw6Xsgm+8xXa/FD1GBAAEBAoK94oGK8D1y/mQ7E9Lue7T7ISoQICBAQKAU7+v02VollMYDabwXJrm3uRWul1oT6vLnXhjQwgABgQPU7oxEl2ZCJjT6HioQICBAQIAHSubT1t9wfXHiQCUfjHN9yolDBQJaGCAg0OqBTr+5HP6wdvNDrZI7NTUV+/tvjeSzcEz9W56p0x4OM/sAeabO8qtO5jgq8+F8IKCFAQIC/Xi763dz90B5zYFuj7XjPdBk5IHk80B1PlPHpXx4HghoYYCAwAUPNDd3K/xh/vtH1R4IygEPBLQwQEDgAE2Td8mLkWK22nxDVCBAQAAICIrAGwxWrF6wsNCvPGnmQNXCHAhoYYCAwAGa2j+A7MdABQIEBAgIICVetzvLLgAVCBAQICDYcx7I9H/jJWPev8Rrdnb3W71xXjGLyE0LddhDKhDQwgABgVKatn2x338u1g9jrzf1y7xiFpGbdt9T1R5SgYAWBggIlGKcA8meJ/uiCdkv03igUWIWkZtGD1SHPaQCAS0MEBC47IHSzAkkec2BTDGLyE2jB6rDHlKBgBYGCAhc80Bp+u4o3oLngYrzQ2XuIRUIaGGAgEAp/wGrhnUMa2f6SgAAAABJRU5ErkJggg=="
+SPRITE_DATA["yard_21_r"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADNklEQVR42u2cvWsUQRjGc7JBOEEMbEBIuDuIikhsUqjkAwQxXBn/AStbP7ASAmFBAlaCWAna2VjZiiHVBQsLLRQRbJLFgHgHsfFQgpzd7AR2mJ39upnd36+akLk3k7mH93mYXaYxGo0mwA46nbNG89fXAzHe3AzGsuZjfG2AgAABgZt40zcuih+arVPsSMkMw19ifIIOBFgYAAICBAQICBAQAAKC4mj4a/PiB9U50PBDqC3UXGhp51An5rPyOdDHP0Zf3u7ut9wFYfo8jg4EWBggIHAUL4mXy/69vNwT452dldQ5YC/0xbjdGqSvc/9CVOfxl7Gvx3h//JOpc8/XK/O5C0KunyQP0YEACwMEBI5y5Byo//pTlAPurqQuqsolxnWe9LTraa1G+SN8G459Pab7M33vnRibngO9OX1cP+f559Tr7N6KtNH98ZcOBFgYICCobAZy5Z1oOfeoUOUh28jyLMw0A21tRxnu+jWzDKfKQ3QgwMIAAYGjeK4sNEnuUc13JQ+VSZY8RAcCLAwQEJCB7Mo9dchDSc5+ysxDdCDAwgABgaM4+SxM5vbgQIyf+lPOrd/0WVgRGYgOBAgIEBDUEM/1f8DF3GOKbbmHDgQICBAQ1CUDca9POXWK4P3BbzG+NJX/TdR0IEBAgICgChlI5eV9f0GM5btzTHPA6p09MZbvzjGtU6n1SPcDzczMxs/517dKNOdfLdGBAAsDBASVykCqs4r2xECfA3pRnlDdnaPKGUfqvOxGdRR3+VRpPfL7QHQgwMIAEBCUhvPvRLuOnIHO/fRj57zIcA5UxLOwh3OX6UCAhQECAtfx2AL7kXOMDXXoQICAAAEBGQjK4JnfKe1vbWwE2jk36UCAhQECgoplINffTQE6ECAgQEAACWksLl5lF4AOBAgIEBDUDW9//3vsLw4Ph9oPT042tXPyquMiNu9hXjXpQICFAQICR2m022e0vhgEj6TxA61f5lWnSrnHhj0soiYdCLAwQEBQtQwk+6IK2S9V/p2ljusZyLY9LKImHQiwMEBAULUMlOWcgHMgO/eQcyDAwgABAcRnoCR+aZpXeB/Izj3kfSDAwgABQc35D8nCca3DPhHqAAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_21_r__light"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADMElEQVR42u2cPWgUQRiGc7KFnCAGNu1GCJEg2gRRiQmIciF2iuWBlSn9wcoqHNhYCWIlmM4rLMRWItpcEFGxMYgQLG5L7yA2d9rI2c2OsMPu7N/NzD5PNUkmX+YmL9/7sjtMYzKZzIAZjMd/tOZ3uy/FuN2+PpU1H+LfBggIEBDYiTd37bT4ohkcY0eqzj3hLzHudz/RgQALA0BAgIAAAQECAkBAUBZemknjL2HinOZyQJ2cdXTZ3GwXXlP3fRwdCLAwQEDgQgZSebns36urPTHe3V3LnAP6oS/G88Ewe517J6M6j75NfT3a++Mf1fqHNZuHxfj7+VOFC2Lpw55WHqIDARYGCAgspeFfjXx08OprlAPurGUuqsol2nUe9xLXE6xH+SPcCae+Ht39mbv7Pvq+5nmg8NKZxDmvn+1lXufGzUgbwbvPdCDAwgABgbMZyJYz0XLuUeaDndCKz5LnTLRuBnrzNspwrct6GU6Vh+hAgIUBAgJL8WxZaJrco5pvSx6qkjx5iA4EWBggICADmZV76pCH0jz7qTIP0YEACwMEBJZi5bswmVvDAzF+4s9at37dd2FlZCA6ECAgQEBQQzzbP4CNuUcX03IPHQgQECAgqEsG4l6fauqUwceDkRifnT1CBwIsDBAQQEwGUnn5wF8WY/nuHN0csH67L8by3Tm6dZxaj3Q/UKt1JXbKtmGiWXpxgQ4EWBggIHAqA6meVczPDJNzQC/KE6q7c1Q54786zzeiOoq7fFxaj3weiA4EWBgAAoLKsP5MtO3IGejETz92zvbfQeb6ZbwLe7Bwjg4EWBggILAdjy0wHznHmFCHDgQICBAQkIGgCp76xyv7W1tbncQ5N+hAgIUBAgLHMpDtZ1OADgQICBAQQEoaKysX2QWgAwECAgQEtctAo9Hv2B8sLi4k/vL+/o/EOUXVsRGT97ComnQgwMIAAYELGUjli53OQ2l8P9Evi6rjUu4xYQ/LqEkHAiwMEBC4loFkX1Qh+6XKv/PUsT0DmbaHZdSkAwEWBggIXMtAeZ4T8BzIzD3kORBgYYCAAOIzUBq/1M0rnAcycw85DwRYGCAgqDn/AIiffaezWEcJAAAAAElFTkSuQmCC"
+SPRITE_DATA["yard_21_r__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAIAAADEouq+AAADQElEQVR42u2cvWsUQRjGc2ZtooiBDX4UewkBEYlNCpWYQEAMKfUfsLL1AytBjCdBsBLEStDOJlVaUQThgqCFjSKWZgsR7yCCmkbC2c3OwQ67s1837+7vV03I3JvJ3MP7PMwO2xoMBmPgBkePT1vNX7//QI3v3rszkjXv42sDBAQICGTiTV0+rX6YCA6zIxWzG/5S43E6EGBhAAgIEBAgIEBAAAgIyqPlX5pTP5jOgXY/homFJuaDxDnUifmsfg70/rfVl/fj+7fCBWH7PI4OBFgYICAQipfGy3X/XlzsqvHW1lLmHLAd+mrcDvrZ69w6FdV59GXk67HeH/9Q5tzz9dxc4YLQ66fJQ3QgwMIAAYFQhs6BepufohxwYylzUVMusa7zuJu4nmAlyh/hq3Dk67Hdn6mb79TY9hzobXAwcc7LZ58zr3P1aqSN5fAPHQiwMEBAUNsMJOVOtJ57TJjykGvkeRZmm4Fev4ky3MULdhnOlIfoQICFAQICoXhSFpom95jmS8lDVZInD9GBAAsDBARkILdyTxPyUJqznyrzEB0IsDBAQCAUkc/CdK71d9T4iT8pbv22z8LKyEB0IEBAgICggXjS/wGJuccW13IPHQgQECAgaEoG4r0+1dQpgw87f9X4zOQBOhBgYYCAAGIykMnLe/68GuvvzrHNASvXt9VYf3eObZ1arUd7P9DszEz8nL2eU6I5uXGeDgRYGCAgqFUGMp1VtMf6yTmgG+UJ07tzTDljqM6L1aiO4V0+dVqPfh+IDgRYGAACgsoQfydaOnoGOvHTj53zPMc5UBnPwtZnz9KBAAsDBATS8dgC99FzjAt16ECAgAABARkIquCpP13Z31pb6yTOuUIHAiwMEBDULANJv5sCdCBAQICAAFLSWlhYZheADgQICBAQNC4DHTnWjv3FeOtf4of3BvsT5xRVRyIu72FRNelAgIUBAgKheGl8sdN5qI1vx87X/bKoOnXKPS7sYRk16UCAhQECAqEMnQPpnqf7ogndL03+naeO9Azk2h6WUZMOBFgYICCoWwZKc06gk+cMw1RHegZybQ/LqEkHAiwMEBDUIQOl8UvbvMJ9IDf3kPtAgIUBAoKG8x80u3Om2HaYdgAAAABJRU5ErkJggg=="
 SPRITE_DATA["forklift_duck_l"] := "iVBORw0KGgoAAAANSUhEUgAAAJAAAABgCAIAAAB9tmz2AAAC5UlEQVR42u2cP2gTURzHX8UurY4uRrgMUYoBORwEiX+KQ3FR6FAQM3QQ7SJughDELIpQhCJmqThWulUUpFSpaWmhiEgotAT/lFNIlopUBJcsbi833OO9Sy65d9fPZ/px/PLyu3z5/b68y0sGHCcnbKVQuCBj1z0t40plRuxXDghAMEAwQDAEAwQDBEs4B/fDTRYKl6ytbX19mQ5jJAKCAR6mxPN26DBAMEAwPCzxNBpe7DVkMlk6jJEICAZ4WGS8Ln2T8amRo9r8zXpTxlcf5ugwQDAEg4R5mPcmEyo/e6Vh7Qdh4lvd5NNhjERAMEj2PszveTb4mX/vtVnvZh3Rtz0ZHcZIBASD/nlY5vJXGTcWj1t18yq/af35LeNP8/e165ydqtBhgGAIBin0MJVvecV/2tcWvXg+FBPf2vnynQ4DBEMw4EyHdSzNL8h47Nq4jJ89fU6HAYIhGOBhIjs3JPS/Te58/eHhQzLe2/sV6rUPPjR9Hta+fvvOTaF7fuh/XzoMEAzBgH1YJ7juGRnXah+1+cpnm6vTivzg9PwrPAwQDMGgXx4W9ny8SMgZRZVvmXwP12seTbwPvH59un1e/+XdJh3GSAQEgxTuw7y3J7Q5+Ymm4qCIG3z92K1IatsqzmpzVpZqgdf9vqXyMzqMkQgIBsn2sL8/3xlk5UO99vBcLZrazu+Gyld5lcrP6DBGIiAY6D3sx/ZKJG/gnLwYy41tPNlKhAAmey/2YYxEQDAI52FxeU8vGLlxRJtTf7Ebew08S2QkAoIB5xJNPUOVH5Wfha1B5Vs8S2QkAoJBsIfZ/D+8Kj7XW6Hyy+XHBjn3Ol6/FzX4GRwcosMYiYBgkJJ92OSMyf/qBp+hr1bXZDw6eq6L9UUsNdBhjERAMGh7WKlUtra4anU58jVVntFPuqmBDmMkAoKBZMBxcqm8sVar898y+5/d2VYDHcZIBASD9J/p8HuAiZdE5Vu9roEOYyQCgoHkP+O1u1vVnZ2+AAAAAElFTkSuQmCC"
 SPRITE_DATA["forklift_duck_l__light"] := "iVBORw0KGgoAAAANSUhEUgAAAJAAAABgCAIAAAB9tmz2AAAC40lEQVR42u2cP2gTURzHr+LSgNhBHRqhQw0UBbkKEQSDXSpZOogUihnDFSGikyCI0EURgoNSoTQ4RrqIQ5faOLTVQVQkCJVgTImCXTqJJBm6uL3ccI9777zL/cnnM/1Ifnf5Xb78fl/e5eVGOp2eEVUsqyRi07wg4lKpaAwrRwxAMEAwQDAEAwQDBIs5R4fhIi3rTmRrq1Se0mGMREAwwMOktNt7dBggGCAYHhZ7arX10GuYnZ2jwxiJgGCAh/nGj+qoiM9Pjbvmf23si/hMoUeHAYIhGMTMw1KtvFZ+d3Ijsl+Eim/J8rt0GCAYgkHi12F2z4uCn9nXXv9FY3RgazI6jJEICAaD87B0vini3xuZSF28zG8y6bSIP689cD3P8dxNOgwQDMEggR4m863Uw0mFo/OhfCkqvrX3vSXi6RwdBgiGYMCejmiwufZaxFcXrol4+VnFMX+6SIcBgiEYDJOHde+33JNsz5rSJZu95PnY+edvRPzn3YqIb922DLf7hyqfOzZ2gg5jJAKCAeswKaZ5UcT1+kfXfNm9zZTsgJ2y5I1TdBggGILBgDxMd3+8EZM9ijLfUvsdLlgezb8V8afV/p7GG+X+fv2Xd/fpMEYiIBgkcB2Wal/3fnDBdH799KIvte0WVl1ztjfrjq/bfUvmZ3QYIxEQDOLtYX9/1RSyzmkde6xa96e23IFWvsyrZH5GhzESAcHA3cN+ftv25QMmzl4J5cI+PNmNhQAqay/WYYxEQDDQ87CwvCcIpoonXXMaLw5Cr4F7iYxEQDBgX6KqZ8jy/fIz3RpkvsW9REYiIBg4e1iUn8Mr40vjUCt/aemxQs49z+cPogY7zWaLDmMkAoJBQtZh2UWF5+qWnffQb229F/HMzGXv51chgBroMEYiIBj0PaxafTVUFyzzjLjUQIcxEgHBQDDS6fQSeWGZjPf/Mtvv3UWtBjqMkQgIBsn3MF0v8cu3gq6BDmMkAoKB4B+OirtFT8PlmAAAAABJRU5ErkJggg=="
 SPRITE_DATA["forklift_duck_l__glass"] := "iVBORw0KGgoAAAANSUhEUgAAAJAAAABgCAIAAAB9tmz2AAAC5klEQVR42u2cQUgUURjHZzOPHSRCrWCLEKQFmTp0KlIWsmsHSfQkUafwJnWRFEmkRYzoVESnwlsd21VrjQ4REYtgLIW6G7Qs6EHw4EHCbm/mMI/3Zndm5834+50ewzdvv/HP9/35Zp+b6uxOW6aSHciKtW1fFuv5hZx1VDlmAYIBggGCIRggGCBYzDl+FB4yOzBobG4rn/JUGC0REAzwMCmVyiYVBggGCIaHxZ6Nrd+R53DhfA8VRksEBAM8LDAK01Wx7us9rYxfK9fE+sajNBUGCIZgEDMPq+fP+YrvGqwY+4fQ8a1m4qkwWiIgGMR7DnN7ngl+5p691srN7GO1bCajwmiJgGDQOg87c9P5/unvhx6jHl7mN237e2L9fXFSuc+lsadUGCAYgkECPUzmW/WxA+W9oxGNajq+tflrgwoDBEMw4EyHcRQW3zmz2vAtsX7+7CUVBgiGYICHWV2v2y31/yY3vv/Jjg6x3t3d8XXvg3zV5WHO9fvjdy3V+0P351JhgGAIBsxhjWDbV8S6VPqmjJe+2/yck8R7h2feU2GAYAgGrfIwv+fjrZicUZT5ls73cGEzO7TseX0k55zXfztRo8JoiYBgkMA5rL6cUcZkhmqSgyK29/Wz9wLJbX30hTJmtVDyvO72LZmfUWG0REAwiLeH7f1Z0ojK+Lr3xJtSMLld2/YVL/MqmZ9RYbREQDBQe1j152ogH5C+eD2SB/s6vx4LAXRmL+YwWiIgGPjzsKi8Jwx675xSxpRfbUeeA+8SaYmAYMC5RF3PkMUH5Wd+c5D5Fu8SaYmAYODtYSb/Dq+MH2V/ZwunpuY0Yh42vH8YObj5d9hOhdESAcEgIXPY7Sfq39VtS3n7ULH4Raz7+682vL8OYeRAhdESAcHA8bCZ6cfGJlcsfgx8T5lntJJmcqDCaImAYCBIdXanE/lgshlIB/e7O9NyoMJoiYBgkPwzHW4P0PGSoHwr7ByoMFoiIBgI/gOywMAsS5wC3gAAAABJRU5ErkJggg=="

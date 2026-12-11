@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **New:** Recaps has its own page in the sidebar, with two views: *Last
+  workday* and *Last week*. If nothing was logged on your last workday, it
+  shows the latest workday that has numbers and says so.
+- **Changed:** Home pages are the standard view. Every ready-made layout is
+  a page (Today, Week, Money & time, Mission control, Heat & rhythm,
+  Records, Drivers, Overview) on one rounded row of tabs. Click a name or
+  press ← →. They can turn by themselves: Settings > Rotate Home pages.
+- **Changed:** the Templates and Customize buttons are gone. Click the
+  small ✎ at the end of the page tabs to customize the page you're on
+  (◀ ▶ ✕ to arrange, click a name to swap, right-click to change), then
+  *Done*. *Reset page* puts a page back the way it was.
+- **New:** hover a Home graph to see its numbers, on a card in Haulkey's style.
+- **Changed:** the "+ Add tile" menu is shorter, grouped like the Home pages.
+- **Fixed:** the trucks in the menu yard no longer blink, run smoother, and
+  keep their spots when the menu refreshes. 9 new truck looks (and holiday
+  lights in December).
+- **Changed:** buttons, page tabs and clocks have rounded corners like the
+  tiles; pop-up menus close when you click anywhere else.
+- **Changed:** Detention asks Shipper or Receiver only once, with the
+  switch on the detention card.
+- **Fixed:** the call note no longer says "special services" when there
+  aren't any; a reefer temperature is shown instead.
+
 - **New:** the recap cards now show real graphs. The daily card is built
   around what you did most yesterday ("Yesterday was a POD day"), compares
   it with a usual same weekday, and shows a different set of graphs each
